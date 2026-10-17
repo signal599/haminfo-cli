@@ -15,6 +15,41 @@ export type alterValuesType = (row: string, values: valuesType) => void;
 export type valueType = string | number | null;
 export type valuesType = Record<string, valueType>;
 
+/**
+ * Streams a pipe-delimited FCC .dat file into a freshly truncated table.
+ *
+ * The files are too large to load into memory, so the import is a small
+ * producer/consumer pipeline:
+ *
+ *   file ReadStream -> readline -> "line" handler -> buffer -> consumer loop -> MySQL
+ *                      (producer)                              (batched inserts)
+ *
+ * Producer: readline emits a "line" event per row. Each row is split on "|",
+ * converted to a typed values object via buildValues(), optionally adjusted by
+ * the caller's alterValues() hook (which gets the raw line, e.g. for
+ * addRowHash), and pushed onto `buffer`.
+ *
+ * Consumer: the while loop at the bottom of importFile() takes up to
+ * `batchSize` rows from the front of the buffer and inserts them with a single
+ * multi-row INSERT. Only one insert is ever in flight.
+ *
+ * Back pressure: reading a file is much faster than inserting into MySQL, so
+ * without throttling the whole file would end up in `buffer`. Once the buffer
+ * holds a full batch the producer calls rl.pause(), which pauses the underlying
+ * file stream. The consumer calls rl.resume() only after its insert completes.
+ * Note that pause() is not immediate: readline still emits the lines left in
+ * the chunk it has already read, so the buffer can overshoot `batchSize` by up
+ * to one stream chunk's worth of lines. That's harmless, the consumer simply
+ * goes round again without waiting when the buffer still holds a full batch.
+ * Memory use is therefore bounded at roughly one batch plus one chunk.
+ *
+ * Signalling: when the consumer needs more rows it awaits waitForLines(), which
+ * parks a resolve function in `notifyConsumer`. The producer calls it when a
+ * full batch is ready, and the "close" handler calls it at EOF (setting `done`)
+ * so the final partial batch gets flushed. Because JS is single threaded, no
+ * line event can run between the consumer checking the buffer and setting
+ * `notifyConsumer`, so a wake-up can't be missed.
+ */
 export async function importFile(
   table: MySqlTable<TableConfig>,
   columns: string[],
@@ -37,21 +72,30 @@ export async function importFile(
     crlfDelay: Infinity,
   });
 
+  // Rows per INSERT statement. Also the buffer level at which reading pauses.
   const batchSize = 1000;
+  // Parsed rows waiting to be inserted. Filled by the line handler, drained
+  // from the front by the consumer loop.
   let buffer: valuesType[] = [];
+  // True while we've paused readline for back pressure.
   let paused = false;
+  // Set when readline closes (EOF). No more rows will arrive.
   let done = false;
   let totalLines = 0;
 
-  // Called by the consumer to process one batch
+  // Resolve function of the promise the consumer is currently awaiting, or
+  // null if the consumer isn't waiting. Set by the consumer in waitForLines(),
+  // called (and cleared) by the producer to wake the consumer up.
   let notifyConsumer: (() => void) | null = null;
 
+  // Consumer side: sleep until the producer has a full batch or hits EOF.
   function waitForLines(): Promise<void> {
     return new Promise((resolve) => {
       notifyConsumer = resolve;
     });
   }
 
+  // Producer: parse each line and add it to the buffer.
   rl.on("line", (row) => {
     const dataRow = row.split("|").map((item) => item.trim());
     const values = buildValues(importSchema, columns, dataRow);
@@ -63,7 +107,9 @@ export async function importFile(
     buffer.push(values);
 
     if (buffer.length >= batchSize) {
-      // We have at least enough for a batch.
+      // We have at least enough for a batch. Stop reading until the consumer
+      // has inserted it. Lines already read from the current chunk will still
+      // arrive after this, so the buffer can grow a little past batchSize.
       if (!paused) {
         paused = true;
         rl.pause();
@@ -88,23 +134,29 @@ export async function importFile(
     }
   });
 
-  // Consumer loop
+  // Consumer loop: runs until EOF has been reached and the buffer is empty.
   while (!done || buffer.length > 0) {
-    // Wait for a full batch unless we're at EOF
+    // Wait for a full batch unless we're at EOF. Re-check after waking rather
+    // than assuming the buffer is full.
     if (buffer.length < batchSize && !done) {
       await waitForLines();
       continue;
     }
 
-    // Take up to batchSize lines from the front of the buffer
+    // Take up to batchSize lines from the front of the buffer. Any overshoot
+    // stays behind for the next iteration. At EOF this may be a partial batch.
     const batch = buffer.splice(0, batchSize);
 
+    // While this await is pending, readline is normally paused, so at most a
+    // chunk's worth of extra lines can accumulate.
     await db.insert(table).values(batch);
 
     totalLines += batch.length;
     console.log(totalLines);
 
-    // Resume readline if we paused it
+    // Resume readline if we paused it. If the buffer still holds a full batch
+    // from overshoot, the line handler will pause again on the next line, and
+    // this loop will insert without waiting.
     if (paused && !done) {
       paused = false;
       rl.resume();
