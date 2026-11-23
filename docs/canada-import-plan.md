@@ -1,0 +1,584 @@
+# Canadian amateur licence import
+
+Spec for importing ISED (Innovation, Science and Economic Development Canada) amateur
+licence data into the same pipeline as the FCC data, by loading one delimited source file
+into the existing `fcc_license_hd` / `fcc_license_en` / `fcc_license_am` staging tables.
+
+Nothing in this document is implemented yet.
+
+---
+
+## 1. Source data
+
+One semicolon-delimited file, `amateur_delim.txt`, 18 fields, with a header row.
+
+```
+callsign;first_name;surname;address_line;city;prov_cd;postal_code;qual_a;qual_b;qual_c;qual_d;qual_e;club_name;club_name_2;club_address;club_city;club_prov_cd;club_postal_code
+VA1AA;Bill;McFadden;188 MILLWOOD DRIVE;MIDDLE SACKVILLE;NS;B4E2X8;A;;C;D;;;;;;;
+VA1DAL;Colin;O'Flynn;;;;;;;;D;E;Dalhousie Space Systems Lab Amateur Radio Club;;115 Mount Edward Road;DARTMOUTH;NS;B2W3K9
+```
+
+Measured against the 2026-11-21 file (`~/Desktop/amateur_delim/amateur_delim.txt`,
+6.6 MB):
+
+| Property | Value |
+| --- | --- |
+| Rows | 92,263 (plus header) |
+| Line endings | CRLF |
+| Encoding | UTF-8, with accented Latin characters (`ALLÉE`, `Sauvé`, `Département`) |
+| Field count | exactly 18 on every row |
+| Delimiter | `;`, never quoted — 34 lines contain a literal `"` as data |
+| Duplicate callsigns | 0 |
+| Blank callsigns | 0 |
+
+Trimmed maximum field widths, and the qualification distribution:
+
+| # | Field | Max | Notes |
+| --- | --- | --- | --- |
+| 1 | `callsign` | 6 | |
+| 2 | `first_name` | 33 | right-padded in the file; may hold several given names (`James Russel`) |
+| 3 | `surname` | 30 | |
+| 4 | `address_line` | 73 | single line; embedded commas |
+| 5 | `city` | 35 | |
+| 6 | `prov_cd` | 2 | 13 valid province/territory codes only, no US states |
+| 7 | `postal_code` | 7 | |
+| 8–12 | `qual_a` … `qual_e` | 1 | `A` 44,471 · `B` 8,400 · `C` 24,487 · `D` 34,025 · `E` 47,792 |
+| 13 | `club_name` | 69 | non-empty on 3,231 rows |
+| 14 | `club_name_2` | 70 | never populated without field 13; `club_name` + `club_name_2` reaches 120 chars |
+| 15 | `club_address` | 71 | never blank on a club row |
+| 16 | `club_city` | 27 | |
+| 17 | `club_prov_cd` | 2 | |
+| 18 | `club_postal_code` | 6 | |
+
+Postal code shapes: 70,812 individual rows are `A1A1A1` (no space), 16 are `A1A 1A1`,
+21,387 are blank, and ~65 are malformed (`ABC1A1`, `A1A1AB`, `A999A1`). Club postal codes
+are effectively all `A1A1A1`.
+
+### 1.1 Facts that drive the design
+
+- **Every row maps to an operator class.** Applying the mapping in §3 in order gives
+  `a` 34,025 · `bh` 42,553 · `b` 15,685 = 92,263. No row falls through, so no fallback
+  branch is needed. (Rows holding only `B`/`C` CW qualifications always also hold `A`,
+  `D` or `E`.)
+- **Club rows always carry a person as well.** All 3,231 club rows have a populated
+  `first_name`/`surname`, and 2,291 also have a populated individual address. The person's
+  name is kept (decision D1), the individual address is discarded in favour of the club
+  address.
+- **22% of individual rows have no address at all.** 20,299 rows have blank
+  `address_line`, `city` and `postal_code`; 18,659 of those have only a province. They
+  collapse into **14 distinct address keys**, so ~20k stations would share ~14
+  `ham_address` rows. These must never be geocoded — see §6.
+- **~3,279 rows are PO boxes**, written many ways: `P.O. BOX`, `PO BOX`, `P O BOX`,
+  `P.O.BOX`, `P.O BOX`, `C.P.`, `CP`. The existing `setPoBox` only matches `PO Box%` and
+  `P.O. Box%`, so most of these would slip through — see §6.2.
+- **Address volume.** 60,659 distinct address keys, of which 14 are the blank-street keys
+  above. So roughly **57,000 new geocodable `ham_address` rows** after PO boxes are
+  excluded, against the ~1.6M US rows already in the table.
+
+### 1.2 Download source
+
+`https://apc-cap.ic.gc.ca/datafiles/amateur_delim.zip` — the archive holds
+`amateur_delim.txt`, `readme_amat_delim.txt` and `lisezmoi_amat_delim.txt`.
+
+The plain-HTTP URL returns a 301 to exactly that HTTPS URL, confirming the path, but the
+HTTPS handshake failed from the development Mac (curl exit 35). **Verify the download on
+the server before relying on it**, and capture the real archive size there to set the
+`MIN_ZIP_BYTES` floor (§7.1).
+
+---
+
+## 2. Approach, and what it forces
+
+Load the CA file into the same three staging tables the FCC files use, so
+`sql-updates.ts` keeps working unchanged in shape. Three new importers
+(`import-ca-hd.ts`, `import-ca-en.ts`, `import-ca-am.ts`) each read the whole file and
+project it onto one table, exactly as the three FCC importers each read one file.
+
+Four consequences fall out of sharing the staging tables, and each needs handling:
+
+1. **`unique_system_identifier` is `decimal(9,0)` and is the primary key** of all three
+   tables. A callsign cannot go in it. See §4.1.
+2. **Both countries truncate the same tables.** A CA run followed by the existing
+   `delete-fcc-inactive` would delete every US station, because the staging tables then
+   describe only Canada. See §5.3.
+3. **The runs must never overlap.** The weekly FCC cron and a weekly CA cron writing the
+   same staging tables would corrupt each other. See §7.3.
+4. **`check-import-counts` uses a single 1.5M-row floor.** A 92k CA import fails it.
+   See §5.5.
+
+---
+
+## 3. Field mapping
+
+As specified in the request. Any column not listed is left blank/NULL, except
+`record_type`, which is `char(2) NOT NULL` with no default — see §4.4.
+
+### `fcc_license_hd`
+
+| Column | Source |
+| --- | --- |
+| `unique_system_identifier` | `callsign` |
+| `call_sign` | `callsign` |
+| `license_status` | `"A"` |
+| `row_hash` | SHA1 of the raw source line |
+
+### `fcc_license_en`
+
+| Column | Source |
+| --- | --- |
+| `unique_system_identifier` | `callsign` |
+| `country_code` | `"CA"` (new column, §4.2) |
+| `row_hash` | SHA1 of the raw source line |
+| `address_hash` | SHA1 over the address, see §4.5 |
+
+Then, when `club_name` is empty:
+
+| Column | Source |
+| --- | --- |
+| `applicant_type_code` | `"I"` |
+| `first_name` | `first_name` |
+| `last_name` | `surname` |
+| `street_address` | `address_line` |
+| `city` | `city` |
+| `state` | `prov_cd` |
+| `zip_code` | `postal_code`, normalised (§4.6) |
+
+and when `club_name` is non-empty:
+
+| Column | Source |
+| --- | --- |
+| `applicant_type_code` | `"C"` |
+| `entity_name` | `club_name`, plus `" "` and `club_name_2` when that is non-empty (D2) |
+| `first_name` | `first_name` (D1) |
+| `last_name` | `surname` (D1) |
+| `street_address` | `club_address` |
+| `city` | `club_city` |
+| `state` | `club_prov_cd` |
+| `zip_code` | `club_postal_code`, normalised (§4.6) |
+
+`applicant_type_code = "C"` satisfies the existing `applicant_type_code != 'I'` test in
+`updateLicenses` and `importNewLicenses`, so club names land in `ham_station.organization`
+with no SQL change.
+
+Per D1 the trustee's name is carried on club rows as well, which is what FCC club records
+already do — `updateLicenses` copies `en.first_name`/`en.last_name` unconditionally, so a
+US club station already holds both an organisation and a contact name. CA clubs therefore
+behave identically, and `export-csv.ts`'s `row.organization || row.last_name` keeps showing
+the club name in the exported `last_name` column. Only the club's own address is used; the
+individual address on those 2,291 rows is dropped.
+
+### `fcc_license_am`
+
+| Column | Source |
+| --- | --- |
+| `unique_system_identifier` | `callsign` |
+| `operator_class` | first match of: `qual_d == "D"` → `"a"`; `qual_e == "E"` → `"bh"`; `qual_a == "A"` → `"b"` |
+| `row_hash` | SHA1 of the raw source line |
+
+Order matters: `D` is tested before `E` and `E` before `A`, because the qualifications are
+cumulative and 47,792 rows hold `E`.
+
+### 3.1 On `row_hash`
+
+All three CA tables get the same hash — SHA1 of the same raw line — because one line feeds
+all three. `updateHash` then computes
+`total_hash = SHA1(CONCAT(hd.row_hash, en.row_hash, am.row_hash))`, i.e. the same hash
+three times. That is harmless: any change to a source line still changes `total_hash`,
+which is all the change detection in `updateLicenses` needs.
+
+---
+
+## 4. Schema changes
+
+### 4.1 `unique_system_identifier`: `decimal(9,0)` → `varchar(10)` (required)
+
+In all three staging tables. This is the blocking change.
+
+Drizzle's `decimal()` has `dataType: 'string'` with no `config.length`, so
+`buildValues()` passes the value straight through and MySQL rejects `'VA1AA'` for a
+decimal column in strict mode. Making it `varchar(10)` holds both a 9-digit FCC
+identifier and a 6-character callsign.
+
+Impact on existing code: all three joins in `sql-updates.ts` are plain equality between
+these columns, so they are unaffected. The only other use is
+`MIN(en2.unique_system_identifier)` in `importNewAddresses`, which just picks one
+representative row per address hash — lexical rather than numeric ordering changes which
+row is picked, not the result.
+
+Alternative considered and rejected: keep the column numeric and give CA rows the source
+line number as a synthetic identifier. All three importers read the same file in the same
+order, so the numbers would agree. Rejected because the identifier would then mean nothing
+on inspection, and a line number can collide with a real 9-digit FCC identifier if the
+tables ever hold both countries at once.
+
+### 4.2 `fcc_license_en.country_code` `char(2)` (new, required)
+
+`'US'` for FCC rows, `'CA'` for ISED rows. Must be added to the FCC `import-en.ts` column
+list and set to `'US'` there, otherwise FCC rows get NULL and
+`importNewAddresses` (§5.2) writes a NULL country.
+
+### 4.3 Column widths
+
+| Table.column | Now | Change to | Why |
+| --- | --- | --- | --- |
+| `fcc_license_am.operator_class` | `char(1)` | `char(2)` | `"bh"` |
+| **`ham_station.operator_class`** | `varchar(1)` | `varchar(2)` | `updateLicenses` copies `am.operator_class` into it — without this, `"bh"` is truncated to `"b"` and 42,553 Basic-with-Honours stations become indistinguishable from Basic. Not in the original request; required. |
+| `fcc_license_en.first_name` | `varchar(20)` | `varchar(50)` | source field is 50 wide, 33 used |
+| `fcc_license_en.last_name` | `varchar(20)` | `varchar(50)` | 30 used |
+| `fcc_license_en.city` | `varchar(20)` | `varchar(40)` | 35 used |
+
+`street_address` (82 ≥ 73), `entity_name` (200 ≥ 120), `zip_code` (10 ≥ 7) and
+`state` (2) already fit. Downstream `ham_station` and `ham_address` columns are
+`varchar(255)`, so they need nothing beyond the `operator_class` widening.
+
+Without the three `fcc_license_en` widenings the data still imports — `buildValues()`
+truncates to the column length — but silently, cutting 35-character city names.
+
+### 4.4 `record_type`
+
+`char(2) NOT NULL` with no default, so an INSERT that omits it fails with
+"Field 'record_type' doesn't have a default value" in strict mode. The CA importers must
+include it in their column set. Proposed: `'HD'`, `'EN'`, `'AM'` respectively, matching
+the FCC files' own record type markers.
+
+### 4.5 `address_hash` must include the country
+
+The current US formula is
+`SHA1(street_address + city + state + zip_code)`. Two rows with identical address fields
+in different countries would hash the same and share one `ham_address` row — and the ~14
+blank-address CA keys would collide with any blank US address.
+
+Use `SHA1('CA' + street_address + city + state + zip_code)` for CA rows and **leave the US
+formula exactly as it is**. Changing the US input would re-hash 1.6M rows and churn
+`ham_station.address_hash` and the whole `ham_address` table on the next run.
+
+### 4.6 Postal code normalisation
+
+6-character codes get a space inserted after the third character (`B4E2X8` → `B4E 2X8`),
+which is the format Geocodio expects. Codes that already contain a space, and the ~65
+malformed ones, pass through unchanged after trimming and upper-casing. Width stays within
+`char(10)`.
+
+(The FCC importer's existing `12345-6789` ZIP+4 reformatting is untouched and must not run
+on CA rows.)
+
+### 4.7 `ham_station.country_code` `char(2)` (new, required — D3)
+
+Set by `updateLicenses` and `importNewLicenses` from `en.country_code`.
+
+The destructive delete in §5.3 needs to know which country a station belongs to. Reaching
+it indirectly through `ham_address.address__country_code` via `address_hash` was the
+alternative; a column on `ham_station` was chosen because it is a direct answer, survives
+an address row going missing, and is what ham-next will want for filtering and exports.
+
+Backfill for existing rows, which must run in the same migration as the column is added
+and before the next import: `UPDATE ham_station SET country_code = 'US'`. Until it does,
+the scoped delete in §5.3 matches nothing and no station is ever removed.
+
+### 4.8 Charset
+
+The source is UTF-8 with accented characters. Confirm the `fcc_license_*` and `ham_*`
+tables and the mysql2 connection are `utf8mb4`; a `latin1` column would mangle `ALLÉE` and
+make `buildValues()`'s character-count truncation disagree with MySQL's byte limit.
+
+---
+
+## 5. Code changes
+
+### 5.1 `import-helper.ts` — generalise `importFile`
+
+Today `importFile(table, columns, filePath, alterValues)` assumes a `|` delimiter, no
+header, and a positional source-column → target-column projection. The CA mapping is
+conditional (club vs individual) and includes constants, so positional projection does not
+express it.
+
+Proposed: keep the streaming producer/consumer core (back pressure, batching, the
+`notifyConsumer` handshake) exactly as documented in the existing comment, and move the
+per-line parsing behind one callback.
+
+```ts
+type ImportOptions = {
+  delimiter?: string;          // default "|"
+  skipFirstLine?: boolean;     // default false
+  mapLine: (line: string) => valuesType | null;   // null = skip this line
+};
+
+export async function importFile(
+  table: MySqlTable<TableConfig>,
+  filePath: string,
+  options: ImportOptions,
+): Promise<void>
+```
+
+The three FCC importers keep their `columns` arrays and get a thin wrapper that builds
+`mapLine` from `getImportSchema()` + `buildValues()` + their existing `alterValues` hook,
+so their behaviour is unchanged. `buildValues()` and the length-truncation it does stay
+exported for the CA importers to reuse.
+
+Header handling: `skipFirstLine` rather than sniffing for the literal `callsign;...`
+header, so a future header change cannot silently import a data-shaped header row.
+
+Note `crlfDelay: Infinity` already handles the CRLF line endings, and the existing
+`.trim()` per field covers the right-padding in `first_name`.
+
+### 5.2 `sql-updates.ts`
+
+| Function | Change |
+| --- | --- |
+| `importNewAddresses` | `'US' AS address__country_code` → `en.country_code`. Required: otherwise CA addresses are stored as US and geocode against the wrong country. |
+| `updateLicenses`, `importNewLicenses` | add `country_code = en.country_code` (§4.7). Required: the §5.3 delete keys off it. |
+| `deleteInactiveStations` | take a country code and scope the delete (§5.3) |
+| `setPoBox` | country-aware rules (§6.2) |
+| `updateHash`, `deleteInactiveAddresses`, `deleteInactiveLocations` | unchanged |
+
+`deleteInactiveAddresses` and `deleteInactiveLocations` are driven by `ham_station` and
+`ham_address`, not by the staging tables, so they are already country-safe and must stay
+as they are — they still clean up after whichever country just ran.
+
+### 5.3 `deleteInactiveStations` must be country-scoped (required)
+
+As written it deletes every `ham_station` row with no matching active `fcc_license_hd`
+row. Run after a CA import, that is every US station.
+
+```sql
+DELETE ham_station
+FROM ham_station
+LEFT JOIN fcc_license_hd hd
+  ON hd.call_sign = ham_station.callsign AND hd.license_status = 'A'
+WHERE hd.unique_system_identifier IS NULL
+  AND ham_station.country_code = ?   -- 'US' or 'CA'
+```
+
+The country comes from the command argument (§5.6), not from the staging tables, so the
+caller states its intent explicitly — consistent with how `update-fcc-data.sh` already
+spells out every step.
+
+### 5.4 Callsign collisions between the two countries
+
+`importNewLicenses` matches on callsign, and `ham_station.callsign` has no unique
+constraint. US prefixes (A, K, N, W) and Canadian ones (VA–VG, VO, VX–VY, CF–CK, CY,
+XJ–XO) do not overlap, so this should never fire. Worth a one-off check after the first
+import:
+
+```sql
+SELECT callsign, COUNT(*) FROM ham_station GROUP BY callsign HAVING COUNT(*) > 1;
+```
+
+### 5.5 `check-import.ts`
+
+`MIN_IMPORT_ROWS = 1_500_000` would reject a 92k CA import and, with `set -e`, stop the
+script — which is the safe failure, but it blocks the feature. Add a second floor
+(`MIN_IMPORT_ROWS_CA`, suggested 80,000 against the observed 92,263) and have
+`checkImportCounts(countryCode)` pick between them. The gate's purpose — refusing to let
+the destructive steps run against a short or empty import — is unchanged and applies to
+the CA run just as much.
+
+### 5.6 `index.ts` commands
+
+New:
+
+| Command | Action |
+| --- | --- |
+| `import-ca-hd` | `importCaHd()` |
+| `import-ca-en` | `importCaEn()` |
+| `import-ca-am` | `importCaAm()` |
+
+Changed to take a `<country>` argument (`US` or `CA`), validated against those two values:
+
+| Command | Why |
+| --- | --- |
+| `check-import-counts` | row-count floor (§5.5) |
+| `delete-fcc-inactive` | scoping (§5.3) |
+| `set-po-box` | country-specific rules (§6.2) |
+
+`update-fcc-data.sh` passes `US`, the new CA script passes `CA`. Making the argument
+required rather than defaulting to `US` means an un-updated caller fails loudly instead of
+silently deleting the wrong country's stations.
+
+---
+
+## 6. Geocoding
+
+### 6.1 `batch-geocode.ts` — `buildAddressMap` is US-only
+
+```ts
+parts.push(`${address.state || ""} ${zip}`);
+parts.push('USA');
+```
+
+and it truncates the postal code to 5 characters. For CA rows this produces
+`..., ON B4E, USA`, which is wrong in both country and postal code.
+
+Changes:
+
+- `selectAddresses` and `geocodeByAddressId` select `hamAddress.addressCountryCode`, and
+  `addressRow` gains the field.
+- `buildAddressMap` branches on it: `USA` with a 5-character ZIP, or `Canada` with the
+  full normalised postal code. Geocodio requires the country spelled out in full —
+  "Canada", not "CA".
+- `stripPoBox`'s regex (`/,\s*?((po)|(p\.o\.))\s+?box\s.*$/i`) should also strip `C.P.`
+  and `CASE POSTALE` suffixes, for the CA addresses that carry a box after a street
+  address.
+
+The existing batch mixes countries freely in one request, which Geocodio accepts, so no
+change to batching or ordering.
+
+**To verify empirically** before the first full run: that Geocodio's Canadian results
+return `accuracy_type` values inside `ACCEPTED_ACCURACY_TYPES`
+(`rooftop`, `point`, `range_interpolation`, `nearest_rooftop_match`, `intersection`,
+`street_center`) at `accuracy >= 0.8`. If Canadian coverage reports a type not on that
+list, otherwise-good addresses are silently recorded as not-found. The
+`geocode-by-address-id` command is the tool for this — run it over a sample of CA rows
+once they are imported and before enabling batch geocoding for them.
+
+### 6.2 `setPoBox` — must also catch the no-address rows
+
+Two gaps for CA:
+
+1. **No address at all.** The 20,299 rows with blank street, city and postal code (14
+   distinct `ham_address` rows) would be geocoded as `, , ON , Canada` and resolve to a
+   province centroid, stacking ~20k stations on a dozen points. Every CA address row with
+   a blank `address__address_line1` must get `no_geocode = 1`.
+2. **PO box spellings.** Add `P O BOX%`, `P.O.BOX%`, `P.O BOX%`, `C.P.%`, `CP %` and
+   `CASE POSTALE%` to the pattern list for CA rows (~3,279 rows).
+
+The US rules — including the `AA`/`AE`/`AP`/`AS`/`GU` administrative areas — stay as they
+are and must not be applied to CA rows, where those codes mean nothing. Proposal: keep one
+`setPoBox(countryCode)` function with a country-scoped `WHERE`, preserving the existing
+`AND no_geocode = 0` so the statement stays idempotent and cheap.
+
+### 6.3 Out of scope
+
+`zip-geocode.ts` and the `zipcodes` table are US ZIP-specific. Canadian FSA (first three
+characters of the postal code) geocoding is a separate piece of work and is not part of
+this change.
+
+---
+
+## 7. Scripts and scheduling
+
+### 7.1 `scripts/download-ca-data.sh` (new)
+
+Mirrors `download-fcc-data.sh`:
+
+- `rm -f amateur_delim.zip amateur_delim.txt` in `downloads/`
+- `curl --fail --location --show-error --retry 3 --retry-delay 30 <url> --remote-name`
+- size floor check (set `MIN_ZIP_BYTES` from the real size measured on the server, §1.2)
+- `unzip -tq` integrity check before extracting
+- `unzip -o amateur_delim.zip amateur_delim.txt`
+
+### 7.2 `scripts/update-ca-data.sh` (new)
+
+Same shape and ordering as `update-fcc-data.sh`, including `set -eo pipefail` and the `ERR`
+trap, because the same argument applies — the later steps are destructive and must not run
+after a failed import:
+
+```
+import-ca-hd / import-ca-en / import-ca-am
+check-import-counts CA
+update-hash
+import-fcc-update
+import-fcc-new
+import-fcc-new-addresses
+delete-fcc-inactive CA
+delete-fcc-inactive-addresses
+delete-fcc-inactive-locations
+set-po-box CA
+truncate-table hd / en / am
+revalidate-cache
+```
+
+Plus `scripts/download-and-update-ca.sh` wrapping the two, matching the existing
+`download-and-update.sh`.
+
+The `import-fcc-*` command names are reused as-is: they operate on whatever the staging
+tables hold. Renaming them to drop `fcc` would be clearer but churns the existing script
+and the deployment; worth doing separately if at all.
+
+### 7.3 Mutual exclusion (required)
+
+The two runs share three truncating tables. If the CA cron starts while the FCC run is
+between its import and its deletes, the FCC deletes see CA data and wipe the US stations —
+exactly the failure §5.3 guards against, but arriving by a different route, and the country
+argument does not help.
+
+Both `download-and-update.sh` and `download-and-update-ca.sh` should take the same
+exclusive `flock` on a single lock file (`logs/import.lock`), using the pattern already in
+`geocode.sh`: hold it on a file descriptor so the kernel releases it even if the run is
+killed. Unlike `geocode.sh`, the loser should **wait** rather than skip — a skipped weekly
+import means a week of stale data. `flock -w <seconds>` with a generous timeout, logging a
+warning when it has to wait.
+
+Cron should also stagger them (different days, or hours far apart) so the lock is a
+backstop rather than the normal path.
+
+---
+
+## 8. Decisions
+
+**D1 — Club rows keep the trustee's name.** `first_name`/`last_name` are mapped from the
+source `first_name`/`surname` on club rows as well as individual ones, alongside
+`entity_name`. This matches FCC club records, which populate both, so a CA club station
+shows an organisation and a contact exactly as a US one does. No SQL change: `updateLicenses`
+and `importNewLicenses` already copy both columns unconditionally, and `export-csv.ts`
+already prefers `organization` over `last_name`. Reflected in §3.
+
+**D2 — `entity_name` joins both club name fields.** `club_name`, then a space and
+`club_name_2` when that is non-empty. Reaches 120 characters at most, well inside
+`entity_name varchar(200)`, and `club_name_2` is never populated without `club_name` so
+there is no orphan case. Reflected in §3.
+
+**D3 — `ham_station.country_code` is added.** `char(2)`, set from `en.country_code`,
+backfilled to `'US'` in the same migration. The §5.3 delete keys off it. Reflected in §4.7.
+
+### Remaining item (no action proposed)
+
+**The 2,002 rows with a blank province.** They keep whatever address they have, minus the
+province. They will mostly end up not-found, or `no_geocode` by §6.2 where the street is
+also blank. Flagged only, in case it is worth revisiting once the first geocode results are
+in.
+
+---
+
+## 9. ham-next implications (not part of this change)
+
+Listed so nothing is lost, to be specified separately:
+
+- Station and address queries that assume US data: state/province filters, ZIP vs postal
+  code search, anything keyed on a 5-character ZIP.
+- The export UI and `export_queue`: `state varchar(2)` and `zip varchar(5)` cannot express
+  a Canadian postal code, and `export-csv.ts`'s `buildWhereClause` filters only on
+  `address__administrative_area`, so an unfiltered export would silently start including
+  Canadian rows. A `country_code` on `export_queue` and in the WHERE clause is the obvious
+  fix, but it spans both repos.
+- Operator class display: the two-character `bh` value, and the fact that Canadian classes
+  (`a`, `b`, `bh`) are not FCC classes.
+- Anywhere "FCC" appears in user-facing copy.
+
+---
+
+## 10. Change summary
+
+**New files**
+
+- `src/lib/imports/import-ca-hd.ts`, `import-ca-en.ts`, `import-ca-am.ts`
+- `scripts/download-ca-data.sh`, `scripts/update-ca-data.sh`,
+  `scripts/download-and-update-ca.sh`
+
+**Modified**
+
+- `src/db/schema.ts` — §4.1, §4.2, §4.3, §4.7
+- `src/lib/imports/import-helper.ts` — §5.1
+- `src/lib/imports/import-en.ts` — set `country_code = 'US'`
+- `src/lib/imports/sql-updates.ts` — §5.2, §5.3, §6.2
+- `src/lib/imports/check-import.ts`, `src/lib/constants.ts` — §5.5
+- `src/lib/geocoding/batch-geocode.ts` — §6.1
+- `src/lib/utils.ts` — `stripPoBox`, §6.1
+- `src/index.ts` — §5.6
+- `scripts/update-fcc-data.sh`, `scripts/download-and-update.sh` — country arguments, lock
+- `drizzle/` — migration for the schema changes, plus the `ham_station.country_code`
+  backfill
+
+**Required before anything else works:** §4.1 (`unique_system_identifier`), §4.2
+(`fcc_license_en.country_code`), §4.3 (`ham_station.operator_class`), §4.7
+(`ham_station.country_code` plus its `'US'` backfill), §5.3 (scoped delete), §7.3 (lock).
