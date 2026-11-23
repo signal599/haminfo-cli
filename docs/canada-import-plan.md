@@ -68,6 +68,12 @@ are effectively all `A1A1A1`.
   `address_line`, `city` and `postal_code`; 18,659 of those have only a province. They
   collapse into **14 distinct address keys**, so ~20k stations would share ~14
   `ham_address` rows. These must never be geocoded — see §6.
+
+  This is a deliberate opt-out, not missing data: Canadian amateurs may choose to withhold
+  their street address from the public file. So the proportion is permanent — it will not
+  improve with a later file, and there is no upstream fix to wait for. These stations are
+  real and licensed, and should appear in the database with no mappable location, rather
+  than being filtered out of the import.
 - **~3,279 rows are PO boxes**, written many ways: `P.O. BOX`, `PO BOX`, `P O BOX`,
   `P.O.BOX`, `P.O BOX`, `C.P.`, `CP`. The existing `setPoBox` only matches `PO Box%` and
   `P.O. Box%`, so most of these would slip through — see §6.2.
@@ -80,10 +86,15 @@ are effectively all `A1A1A1`.
 `https://apc-cap.ic.gc.ca/datafiles/amateur_delim.zip` — the archive holds
 `amateur_delim.txt`, `readme_amat_delim.txt` and `lisezmoi_amat_delim.txt`.
 
-The plain-HTTP URL returns a 301 to exactly that HTTPS URL, confirming the path, but the
-HTTPS handshake failed from the development Mac (curl exit 35). **Verify the download on
-the server before relying on it**, and capture the real archive size there to set the
-`MIN_ZIP_BYTES` floor (§7.1).
+The URL is confirmed good — it had been used successfully shortly before this was written.
+A TLS handshake failure seen from the development Mac (curl exit 35) was a transient
+outage at ISED, not a problem with the URL or with the client. Still capture the real
+archive size from a successful download to set the `MIN_ZIP_BYTES` floor (§7.1).
+
+That the host goes down occasionally is itself worth designing for: the existing
+`--retry 3 --retry-delay 30` covers a blip, and `set -eo pipefail` means a longer outage
+fails the run cleanly without touching the staging tables. A missed weekly run is not a
+problem — the next one picks up the current file.
 
 ---
 
@@ -423,13 +434,14 @@ Changes:
 The existing batch mixes countries freely in one request, which Geocodio accepts, so no
 change to batching or ordering.
 
-**To verify empirically** before the first full run: that Geocodio's Canadian results
-return `accuracy_type` values inside `ACCEPTED_ACCURACY_TYPES`
+**Being verified empirically** ahead of implementation, by hand against Geocodio: that its
+Canadian results return `accuracy_type` values inside `ACCEPTED_ACCURACY_TYPES`
 (`rooftop`, `point`, `range_interpolation`, `nearest_rooftop_match`, `intersection`,
 `street_center`) at `accuracy >= 0.8`. If Canadian coverage reports a type not on that
-list, otherwise-good addresses are silently recorded as not-found. The
-`geocode-by-address-id` command is the tool for this — run it over a sample of CA rows
-once they are imported and before enabling batch geocoding for them.
+list, otherwise-good addresses are silently recorded as not-found, so the list may need a
+Canadian variant. Whatever the hand testing shows about accepted types, address formatting
+and postal-code handling should be settled before §6.1 is written. Once CA rows are in the
+database, `geocode-by-address-id` re-checks the same thing through the real code path.
 
 ### 6.2 `setPoBox` — must also catch the no-address rows
 
@@ -509,8 +521,10 @@ killed. Unlike `geocode.sh`, the loser should **wait** rather than skip — a sk
 import means a week of stale data. `flock -w <seconds>` with a generous timeout, logging a
 warning when it has to wait.
 
-Cron should also stagger them (different days, or hours far apart) so the lock is a
-backstop rather than the normal path.
+**Decided:** the two crons run on different days, which is the primary guard — the lock
+should never be contended in normal operation. It stays as a backstop, because the cost of
+being wrong is losing every US station, and a run that overruns its day (a slow import, a
+retried download, a manual run) is the case nobody plans for.
 
 ---
 
@@ -531,12 +545,11 @@ there is no orphan case. Reflected in §3.
 **D3 — `ham_station.country_code` is added.** `char(2)`, set from `en.country_code`,
 backfilled to `'US'` in the same migration. The §5.3 delete keys off it. Reflected in §4.7.
 
-### Remaining item (no action proposed)
-
-**The 2,002 rows with a blank province.** They keep whatever address they have, minus the
-province. They will mostly end up not-found, or `no_geocode` by §6.2 where the street is
-also blank. Flagged only, in case it is worth revisiting once the first geocode results are
-in.
+**D4 — the 2,002 rows with a blank province are upstream errors.** A withheld address
+blanks the street, city and postal code together; a province on its own missing is not
+that, it is bad data in the source file. Nothing to do about it here: they keep whatever
+address they have, and will end up not-found, or `no_geocode` by §6.2 where the street is
+also blank. No special handling, and no expectation that they ever geocode.
 
 ---
 
