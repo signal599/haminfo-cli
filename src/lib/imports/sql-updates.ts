@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { closeDb, getDb } from "../db-helper.js";
+import { assertCountryCode } from "../utils.js";
 import logger from "../logger.js";
 
 export async function truncateTable(tableName: string) {
@@ -47,6 +48,7 @@ export async function updateLicenses() {
     hs.organization = CASE WHEN applicant_type_code != 'I' THEN en.entity_name ELSE NULL END,
     hs.operator_class = am.operator_class,
     hs.previous_callsign = am.previous_callsign,
+    hs.country_code = en.country_code,
     hs.total_hash = hd.total_hash,
     hs.address_hash = en.address_hash,
     hs.changed = unix_timestamp()
@@ -57,7 +59,7 @@ export async function updateLicenses() {
   const result = await db.execute(sql.raw(rawSql));
   await closeDb();
 
-  const msg = `${result[0].affectedRows} existing FCC licenses updated`;
+  const msg = `${result[0].affectedRows} existing licenses updated`;
   console.log(msg);
   logger.info(msg);
 }
@@ -68,11 +70,11 @@ export async function importNewLicenses() {
   const rawSql = `
     INSERT INTO ham_station
     (callsign, first_name, middle_name, last_name, suffix,
-    organization, operator_class, previous_callsign, total_hash, address_hash,
+    organization, operator_class, previous_callsign, country_code, total_hash, address_hash,
     created, changed)
     SELECT hd.call_sign AS callsign, en.first_name, en.mi AS middle_name, en.last_name, en.suffix,
     CASE WHEN applicant_type_code != 'I' THEN en.entity_name ELSE NULL END AS organization,
-    am.operator_class, am.previous_callsign, hd.total_hash, en.address_hash,
+    am.operator_class, am.previous_callsign, en.country_code, hd.total_hash, en.address_hash,
     unix_timestamp() AS created, unix_timestamp() AS changed
     FROM fcc_license_hd hd
     INNER JOIN fcc_license_en en ON en.unique_system_identifier = hd.unique_system_identifier
@@ -84,7 +86,7 @@ export async function importNewLicenses() {
   const result = await db.execute(sql.raw(rawSql));
   await closeDb();
 
-  const msg = `${result[0].affectedRows} new FCC licenses imported`;
+  const msg = `${result[0].affectedRows} new licenses imported`;
   console.log(msg);
   logger.info(msg);
 }
@@ -100,7 +102,7 @@ export async function importNewAddresses() {
     created, changed)
     SELECT address_hash as hash,
     en.street_address AS address__address_line1, en.city AS address__locality, en.state AS address__administrative_area,
-    en.zip_code AS address__postal_code, 'US' AS address__country_code, 0 AS geocode_status,
+    en.zip_code AS address__postal_code, en.country_code AS address__country_code, 0 AS geocode_status,
     unix_timestamp() AS created, unix_timestamp() AS changed
     FROM fcc_license_en en
     INNER JOIN fcc_license_hd hd ON hd.unique_system_identifier = en.unique_system_identifier AND hd.license_status = 'A'
@@ -114,25 +116,37 @@ export async function importNewAddresses() {
   const result = await db.execute(sql.raw(rawSql));
   await closeDb();
 
-  const msg = `${result[0].affectedRows} new FCC addresses imported`;
+  const msg = `${result[0].affectedRows} new addresses imported`;
   console.log(msg);
   logger.info(msg);
 }
 
-export async function deleteInactiveStations() {
+/**
+ * Deletes stations of one country that no longer hold an active licence.
+ *
+ * The country argument is not optional and not cosmetic. The staging tables hold one
+ * country at a time, so without it this statement reads "no active licence anywhere" and,
+ * run after a Canadian import, would delete every US station. Scoping on
+ * ham_station.country_code confines it to the country whose data was just loaded.
+ *
+ * The value is bound as a parameter, not interpolated, because it arrives from the command
+ * line; assertCountryCode rejects anything but US or CA before that.
+ */
+export async function deleteInactiveStations(countryCode: string) {
+  const country = assertCountryCode(countryCode);
   const db = await getDb();
 
-  const rawSql = `
+  const result = await db.execute(sql`
     DELETE ham_station
     FROM ham_station
     LEFT JOIN fcc_license_hd hd ON hd.call_sign = ham_station.callsign AND hd.license_status = 'A'
     WHERE hd.unique_system_identifier IS NULL
-  `;
+    AND ham_station.country_code = ${country}
+  `);
 
-  const result = await db.execute(sql.raw(rawSql));
   await closeDb();
 
-  const msg = `${result[0].affectedRows} inactive FCC stations deleted`;
+  const msg = `${result[0].affectedRows} inactive ${country} stations deleted`;
   console.log(msg);
   logger.info(msg);
 }
@@ -150,7 +164,7 @@ export async function deleteInactiveAddresses() {
   const result = await db.execute(sql.raw(rawSql));
   await closeDb();
 
-  const msg = `${result[0].affectedRows} inactive FCC addresses deleted`;
+  const msg = `${result[0].affectedRows} inactive addresses deleted`;
   console.log(msg);
   logger.info(msg);
 }
@@ -168,7 +182,7 @@ export async function deleteInactiveLocations() {
   const result = await db.execute(sql.raw(rawSql));
   await closeDb();
 
-  const msg = `${result[0].affectedRows} inactive FCC locations deleted`;
+  const msg = `${result[0].affectedRows} inactive locations deleted`;
   console.log(msg);
   logger.info(msg);
 }

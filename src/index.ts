@@ -141,9 +141,10 @@ program
 
 program
   .command("delete-fcc-inactive")
-  .description("Delete inactive stations")
-  .action(run(async () => {
-    await deleteInactiveStations();
+  .description("Delete stations of one country that no longer hold an active licence")
+  .argument("<string>", "country code: US or CA")
+  .action(run(async (country) => {
+    await deleteInactiveStations(country);
   }));
 
 program

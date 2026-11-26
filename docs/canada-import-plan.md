@@ -503,19 +503,43 @@ has not been applied yet.
 
 | Function | Change |
 | --- | --- |
-| `importNewAddresses` | `'US' AS address__country_code` → `en.country_code`. Required: otherwise CA addresses are stored as US and geocode against the wrong country. |
-| `updateLicenses`, `importNewLicenses` | add `country_code = en.country_code` (§4.7). Required: the §5.3 delete keys off it. |
-| `deleteInactiveStations` | take a country code and scope the delete (§5.3) |
-| `setPoBox` | country-aware rules (§6.2) |
+| `importNewAddresses` | `'US' AS address__country_code` → `en.country_code`. Required: otherwise CA addresses are stored as US and geocode against the wrong country. **Done.** |
+| `updateLicenses`, `importNewLicenses` | add `country_code = en.country_code` (§4.7). Required: the §5.3 delete keys off it. **Done.** |
+| `deleteInactiveStations` | take a country code and scope the delete (§5.3). **Done.** |
+| `setPoBox` | country-aware rules (§6.2). Still to do. |
 | `updateHash`, `deleteInactiveAddresses`, `deleteInactiveLocations` | unchanged |
 
 `deleteInactiveAddresses` and `deleteInactiveLocations` are driven by `ham_station` and
 `ham_address`, not by the staging tables, so they are already country-safe and must stay
-as they are — they still clean up after whichever country just ran.
+as they are — they still clean up after whichever country just ran. Confirmed on dev: both
+deleted 0 rows after the Canadian import, leaving the US addresses and locations alone.
 
-### 5.3 `deleteInactiveStations` must be country-scoped (required)
+The log messages lost the word "FCC" ("23 new licenses imported" rather than "23 new FCC
+licenses imported"), since these functions now run for either country and the old wording
+would be wrong half the time. `deleteInactiveStations` names the country it was given
+instead.
 
-As written it deletes every `ham_station` row with no matching active `fcc_license_hd`
+**Verified end to end on dev**, with the Canadian rows already in the staging tables:
+
+| Step | Result |
+| --- | --- |
+| `update-hash` | 92,263 hashes updated |
+| `import-fcc-update` | 0 existing updated — no US station shares a Canadian callsign (§5.4) |
+| `import-fcc-new` | 92,263 stations imported |
+| `import-fcc-new-addresses` | 60,659 addresses imported, matching the distinct hash count |
+| `delete-fcc-inactive CA` | 0 deleted, US count unchanged |
+| `delete-fcc-inactive-addresses` / `-locations` | 0 each |
+
+Afterwards `ham_station` holds 92,263 CA and 823,954 US rows, `ham_address` 60,659 CA and
+780,830 US. The operator classes came through intact — `bh` 42,553, `a` 34,025, `b` 15,685
+— which is also the first end-to-end proof that widening `ham_station.operator_class` to
+two characters (§4.3) works, since `bh` would otherwise have arrived as `b`. All 3,231
+clubs have `organization` set, every CA station resolves to a `ham_address` row, and
+spot-checked rows carry their accents and spaced postal codes through the join.
+
+### 5.3 `deleteInactiveStations` must be country-scoped (implemented)
+
+As written it deleted every `ham_station` row with no matching active `fcc_license_hd`
 row. Run after a CA import, that is every US station.
 
 ```sql
@@ -529,7 +553,22 @@ WHERE hd.unique_system_identifier IS NULL
 
 The country comes from the command argument (§5.6), not from the staging tables, so the
 caller states its intent explicitly — consistent with how `update-fcc-data.sh` already
-spells out every step.
+spells out every step. The argument is required: an un-updated caller fails loudly rather
+than deleting the wrong country's stations.
+
+**The value is bound as a parameter, not interpolated.** Every other statement in
+`sql-updates.ts` is a `sql.raw()` string, which is fine while nothing in them comes from
+outside, but this one takes a value straight from `argv`. So this statement uses drizzle's
+`sql` template, and `assertCountryCode()` rejects anything that is not `US` or `CA` before
+it gets that far. Verified: `delete-fcc-inactive XX` and
+`delete-fcc-inactive "US' OR '1'='1"` are both refused with a clear message and a non-zero
+exit, and a lowercase `ca` is accepted and normalised.
+
+**The hazard was measured, not assumed.** With the Canadian data staged on dev and 823,954
+US stations in `ham_station`, the unscoped predicate matched **all 823,954 US rows** — the
+whole US side, one command away from deletion. Scoped to `CA` it deleted 0, correctly,
+since every Canadian station had just been imported with an active licence, and the US
+count was unchanged afterwards.
 
 ### 5.4 Callsign collisions between the two countries
 
@@ -916,7 +955,9 @@ Listed so nothing is lost, to be specified separately:
 - `src/db/schema.ts` — §4.1, §4.2, §4.3, §4.7, **done**
 - `src/lib/imports/import-helper.ts` — §5.1, **done**
 - `src/lib/imports/import-en.ts` — set `country_code = 'US'`
-- `src/lib/imports/sql-updates.ts` — §5.2, §5.3, §6.2
+- `src/lib/imports/sql-updates.ts` — §5.2 and §5.3 **done**; `setPoBox` §6.2 still to do
+- `src/lib/constants.ts`, `src/lib/utils.ts` — country codes and `assertCountryCode`,
+  **done**
 - `src/lib/imports/check-import.ts`, `src/lib/constants.ts` — §5.5
 - `src/lib/geocoding/batch-geocode.ts` — §6.1; retry comparison §6.4 **done**
 - `src/lib/utils.ts` — `stripPoBox` §6.1; `addressesMatch` and `addPostalCodeComma` §6.4

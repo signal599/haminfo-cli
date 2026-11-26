@@ -1,3 +1,9 @@
+// The countries whose licence data is imported. Both live in the same ham_station and
+// ham_address tables, distinguished by country_code.
+export const COUNTRY_US = "US";
+export const COUNTRY_CA = "CA";
+export const COUNTRY_CODES = [COUNTRY_US, COUNTRY_CA];
+
 export const GEOCODE_STATUS_PENDING = 0;
 export const GEOCODE_STATUS_SUCCESS = 1;
 export const GEOCODE_STATUS_NOT_FOUND_RAW_ADDRESS = 2;

@@ -1,4 +1,24 @@
+import { COUNTRY_CODES } from "./constants.js";
 import logger from "./logger.js";
+
+/**
+ * Validates a country code coming from the command line.
+ *
+ * The country decides which half of ham_station a destructive delete applies to, so a
+ * typo must stop the run rather than silently match nothing — and the value must never
+ * reach the SQL unchecked.
+ */
+export function assertCountryCode(value: string): string {
+  const code = (value ?? "").trim().toUpperCase();
+
+  if (!COUNTRY_CODES.includes(code)) {
+    throw new Error(
+      `Invalid country '${value}'. Expected one of: ${COUNTRY_CODES.join(", ")}`,
+    );
+  }
+
+  return code;
+}
 
 export function isNumeric(value: string): boolean {
   return !isNaN(Number(value)) && value.trim() !== '';
