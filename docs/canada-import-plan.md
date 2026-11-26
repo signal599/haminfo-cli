@@ -79,7 +79,15 @@ are effectively all `A1A1A1`.
   `P.O. Box%`, so most of these would slip through — see §6.2.
 - **Address volume.** 60,659 distinct address keys, of which 14 are the blank-street keys
   above. So roughly **57,000 new geocodable `ham_address` rows** after PO boxes are
-  excluded, against the ~1.6M US rows already in the table.
+  excluded, against the US rows already in `ham_address`.
+
+  For rough scale, the dev database held `ham_station` 823,954, `ham_address` 780,830 and
+  `ham_location` 683,486 when the §4.9 migration ran. **Dev data is old and production is
+  larger**, so treat these as a floor, not a measurement of the live system. What is firm
+  is the Canadian side: about 92k stations and 57k addresses added.
+
+  Note also that these counts are *active licences*, far below the 1.69M rows in each FCC
+  file, because the import keeps only `license_status = 'A'`.
 
 ### 1.2 Download source
 
@@ -261,7 +269,7 @@ in different countries would hash the same and share one `ham_address` row — a
 blank-address CA keys would collide with any blank US address.
 
 Use `SHA1('CA' + street_address + city + state + zip_code)` for CA rows and **leave the US
-formula exactly as it is**. Changing the US input would re-hash 1.6M rows and churn
+formula exactly as it is**. Changing the US input would re-hash every US row and churn
 `ham_station.address_hash` and the whole `ham_address` table on the next run.
 
 ### 4.6 Postal code normalisation
@@ -302,23 +310,27 @@ The source is UTF-8 with accented characters. Confirm the `fcc_license_*` and `h
 tables and the mysql2 connection are `utf8mb4`; a `latin1` column would mangle `ALLÉE` and
 make `buildValues()`'s character-count truncation disagree with MySQL's byte limit.
 
-### 4.9 One-time migration SQL (implemented in `schema.ts`; SQL not yet run)
+### 4.9 One-time migration SQL (applied to the dev database)
 
-`schema.ts` is updated. The database is not: this project has no applied drizzle
-migrations — `drizzle/0000_yellow_firebrand.sql` is an introspection dump and is entirely
-commented out — so, as with the batch-geocode work, the DDL is hand-written here and run
-manually.
+This project has no applied drizzle migrations — `drizzle/0000_yellow_firebrand.sql` is an
+introspection dump and is entirely commented out — so, as with the batch-geocode work, the
+DDL is hand-written here and run manually. **Run on the local dev database
+(`127.0.0.1`/`haminfo`, MySQL 8.0.46). Still to run on the server.**
 
-**Check the charset first.** `MODIFY` restates a column completely and silently drops any
-column-level attribute not repeated, a `CHARACTER SET`/`COLLATE` clause included. Run
-`SHOW CREATE TABLE fcc_license_en` and carry any explicit clause into the `MODIFY` below,
-or a widened column can come back on the table's default charset and mangle the accented
-Canadian names (§4.8).
+**The charset concern turned out not to apply.** `MODIFY` restates a column completely and
+silently drops any column-level attribute not repeated, a `CHARACTER SET`/`COLLATE` clause
+included — which would matter for columns about to hold accented Canadian names (§4.8).
+Checked before altering: every affected column was already `utf8mb4` /
+`utf8mb4_0900_ai_ci`, matching each table's own default collation, so there was no explicit
+clause to preserve and the `MODIFY`s below need none. Confirmed `utf8mb4` afterwards too.
+The dev and production schemas are the same — only the data differs, dev being older — so
+this should hold on the server, but it costs nothing to confirm there before altering.
 
 Execution 1 — the staging tables. `update-fcc-data.sh` truncates all three at the end of
 each run, so these should be metadata-only changes on empty tables. Confirm with
 `SELECT COUNT(*)` first; if a run was interrupted and left rows behind, truncate before
-altering, since the primary key type is changing.
+altering, since the primary key type is changing. On dev all three were empty and the
+alters took 74ms, 22ms and 16ms.
 
 ```sql
 ALTER TABLE fcc_license_hd
@@ -336,9 +348,11 @@ ALTER TABLE fcc_license_en
   ADD COLUMN country_code CHAR(2) NOT NULL DEFAULT 'US';
 ```
 
-Execution 2 — `ham_station`. Around 1.6M rows, so unlike the first this one rewrites a real
-table and takes time. The `DEFAULT` sets every existing row to `'US'` as part of the
-`ADD COLUMN`, so there is no separate backfill.
+Execution 2 — `ham_station`. Unlike the first, this rewrites a real table. On dev that was
+823,954 rows in 3.8 seconds, with the row count unchanged either side; production holds
+more, so allow proportionally longer and expect the table to be locked for it. The
+`DEFAULT` sets every existing row to `'US'` as part of the `ADD COLUMN`, so there is no
+separate backfill.
 
 ```sql
 ALTER TABLE ham_station
@@ -354,6 +368,11 @@ SELECT COUNT(*) FROM ham_station WHERE country_code <> 'US';
 
 Expect `0` — every row existing before this change is a US licence. A non-zero count means
 the default did not apply as expected and the §5.3 delete cannot be trusted.
+
+On dev: `0` rows not `'US'` and `0` NULL, so the `ADD COLUMN` default did backfill all
+823,954 rows. Also confirmed afterwards that each staging table still has its primary key
+on `unique_system_identifier` — the column whose type changed — and that every altered
+column came back the intended type and `utf8mb4`.
 
 Nothing in the existing code reads these columns in a way the changes affect: the joins in
 `sql-updates.ts` are equality between the two identifier columns, and the only ordering use
@@ -579,7 +598,8 @@ change to batching or ordering.
 #### Two consequences to be aware of
 
 **The US address strings change too.** Adding the comma and dropping empty components
-reshapes the string built for all ~1.6M existing US rows. Geocoding is unaffected (tested).
+reshapes the string built for every existing US address row. Geocoding is unaffected
+(tested).
 The knock-on effect on the retry comparison turned out to be worse than "marginal" and is
 dealt with separately in §6.4.
 
@@ -847,10 +867,12 @@ Listed so nothing is lost, to be specified separately:
 - `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
 - `src/index.ts` — §5.6
 - `scripts/update-fcc-data.sh`, `scripts/download-and-update.sh` — country arguments, lock
+
 **Database**
 
-- The DDL for the schema changes is in §4.9, to be run by hand. There are no drizzle
-  migration files in this project. **Not yet run.**
+- The DDL for the schema changes is in §4.9, run by hand. There are no drizzle migration
+  files in this project. **Applied to dev; still to run on the server**, where it is a
+  prerequisite for deploying any of this.
 
 **Required before anything else works:** §4.1 (`unique_system_identifier`), §4.2
 (`fcc_license_en.country_code`), §4.3 (`ham_station.operator_class`), §4.7
