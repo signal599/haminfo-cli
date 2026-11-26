@@ -224,9 +224,10 @@ tables ever hold both countries at once.
 
 ### 4.2 `fcc_license_en.country_code` `char(2)` (new, required)
 
-`'US'` for FCC rows, `'CA'` for ISED rows. Must be added to the FCC `import-en.ts` column
-list and set to `'US'` there, otherwise FCC rows get NULL and
-`importNewAddresses` (§5.2) writes a NULL country.
+`'US'` for FCC rows, `'CA'` for ISED rows. Declared `NOT NULL DEFAULT 'US'`, so the FCC
+importer is correct whether or not it sets the column, and `importNewAddresses` (§5.2) can
+never write a NULL country. Still worth adding to `import-en.ts`'s column list explicitly,
+so the value is stated by the importer rather than left to a default.
 
 ### 4.3 Column widths
 
@@ -285,15 +286,78 @@ it indirectly through `ham_address.address__country_code` via `address_hash` was
 alternative; a column on `ham_station` was chosen because it is a direct answer, survives
 an address row going missing, and is what ham-next will want for filtering and exports.
 
-Backfill for existing rows, which must run in the same migration as the column is added
-and before the next import: `UPDATE ham_station SET country_code = 'US'`. Until it does,
-the scoped delete in §5.3 matches nothing and no station is ever removed.
+Declared `NOT NULL DEFAULT 'US'`, which does two jobs: existing rows take `'US'` as part
+of the `ADD COLUMN`, so no separate backfill statement is needed, and an insert made before
+the import code sets the column explicitly is still correct. That matters because the
+schema change lands before the import work — without the default, the next weekly FCC run
+would hit a NOT NULL violation, and with the column merely nullable those rows would be
+invisible to the §5.3 delete and never cleaned up.
+
+The same reasoning applies to `fcc_license_en.country_code` (§4.2), which is declared the
+same way, so the FCC importer stays correct whether or not it sets the column.
 
 ### 4.8 Charset
 
 The source is UTF-8 with accented characters. Confirm the `fcc_license_*` and `ham_*`
 tables and the mysql2 connection are `utf8mb4`; a `latin1` column would mangle `ALLÉE` and
 make `buildValues()`'s character-count truncation disagree with MySQL's byte limit.
+
+### 4.9 One-time migration SQL (implemented in `schema.ts`; SQL not yet run)
+
+`schema.ts` is updated. The database is not: this project has no applied drizzle
+migrations — `drizzle/0000_yellow_firebrand.sql` is an introspection dump and is entirely
+commented out — so, as with the batch-geocode work, the DDL is hand-written here and run
+manually.
+
+**Check the charset first.** `MODIFY` restates a column completely and silently drops any
+column-level attribute not repeated, a `CHARACTER SET`/`COLLATE` clause included. Run
+`SHOW CREATE TABLE fcc_license_en` and carry any explicit clause into the `MODIFY` below,
+or a widened column can come back on the table's default charset and mangle the accented
+Canadian names (§4.8).
+
+Execution 1 — the staging tables. `update-fcc-data.sh` truncates all three at the end of
+each run, so these should be metadata-only changes on empty tables. Confirm with
+`SELECT COUNT(*)` first; if a run was interrupted and left rows behind, truncate before
+altering, since the primary key type is changing.
+
+```sql
+ALTER TABLE fcc_license_hd
+  MODIFY unique_system_identifier VARCHAR(10) NOT NULL;
+
+ALTER TABLE fcc_license_am
+  MODIFY unique_system_identifier VARCHAR(10) NOT NULL,
+  MODIFY operator_class CHAR(2);
+
+ALTER TABLE fcc_license_en
+  MODIFY unique_system_identifier VARCHAR(10) NOT NULL,
+  MODIFY first_name VARCHAR(50),
+  MODIFY last_name VARCHAR(50),
+  MODIFY city VARCHAR(40),
+  ADD COLUMN country_code CHAR(2) NOT NULL DEFAULT 'US';
+```
+
+Execution 2 — `ham_station`. Around 1.6M rows, so unlike the first this one rewrites a real
+table and takes time. The `DEFAULT` sets every existing row to `'US'` as part of the
+`ADD COLUMN`, so there is no separate backfill.
+
+```sql
+ALTER TABLE ham_station
+  MODIFY operator_class VARCHAR(2),
+  ADD COLUMN country_code CHAR(2) NOT NULL DEFAULT 'US';
+```
+
+Verify:
+
+```sql
+SELECT COUNT(*) FROM ham_station WHERE country_code <> 'US';
+```
+
+Expect `0` — every row existing before this change is a US licence. A non-zero count means
+the default did not apply as expected and the §5.3 delete cannot be trusted.
+
+Nothing in the existing code reads these columns in a way the changes affect: the joins in
+`sql-updates.ts` are equality between the two identifier columns, and the only ordering use
+is `MIN(unique_system_identifier)` picking a representative row (§4.1).
 
 ---
 
@@ -747,7 +811,7 @@ Listed so nothing is lost, to be specified separately:
 
 **Modified**
 
-- `src/db/schema.ts` — §4.1, §4.2, §4.3, §4.7
+- `src/db/schema.ts` — §4.1, §4.2, §4.3, §4.7, **done**
 - `src/lib/imports/import-helper.ts` — §5.1
 - `src/lib/imports/import-en.ts` — set `country_code = 'US'`
 - `src/lib/imports/sql-updates.ts` — §5.2, §5.3, §6.2
@@ -758,8 +822,10 @@ Listed so nothing is lost, to be specified separately:
 - `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
 - `src/index.ts` — §5.6
 - `scripts/update-fcc-data.sh`, `scripts/download-and-update.sh` — country arguments, lock
-- `drizzle/` — migration for the schema changes, plus the `ham_station.country_code`
-  backfill
+**Database**
+
+- The DDL for the schema changes is in §4.9, to be run by hand. There are no drizzle
+  migration files in this project. **Not yet run.**
 
 **Required before anything else works:** §4.1 (`unique_system_identifier`), §4.2
 (`fcc_license_en.country_code`), §4.3 (`ham_station.operator_class`), §4.7
