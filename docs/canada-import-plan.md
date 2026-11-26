@@ -370,34 +370,59 @@ header, and a positional source-column → target-column projection. The CA mapp
 conditional (club vs individual) and includes constants, so positional projection does not
 express it.
 
-Proposed: keep the streaming producer/consumer core (back pressure, batching, the
-`notifyConsumer` handshake) exactly as documented in the existing comment, and move the
-per-line parsing behind one callback.
+**Implemented.** The streaming producer/consumer core (back pressure, batching, the
+`notifyConsumer` handshake) is unchanged and keeps its comment; only the per-line parsing
+moved behind a callback.
 
 ```ts
-type ImportOptions = {
-  delimiter?: string;          // default "|"
-  skipFirstLine?: boolean;     // default false
-  mapLine: (line: string) => valuesType | null;   // null = skip this line
+export type mapRowType = (fields: string[], line: string) => valuesType | null;
+
+export type importOptions = {
+  delimiter: string;
+  skipFirstLine?: boolean;
+  mapRow: mapRowType;
 };
 
-export async function importFile(
+export async function importDelimitedFile(
   table: MySqlTable<TableConfig>,
   filePath: string,
-  options: ImportOptions,
-): Promise<void>
+  options: importOptions,
+)
 ```
 
-The three FCC importers keep their `columns` arrays and get a thin wrapper that builds
-`mapLine` from `getImportSchema()` + `buildValues()` + their existing `alterValues` hook,
-so their behaviour is unchanged. `buildValues()` and the length-truncation it does stay
-exported for the CA importers to reuse.
+Two deviations from what this section first proposed, both for the better:
 
-Header handling: `skipFirstLine` rather than sniffing for the literal `callsign;...`
+- **The core splits, and hands `mapRow` the fields plus the raw line**, rather than passing
+  the raw line and letting each caller split it. The split-and-trim is identical for every
+  import, so it stays in one place, and `mapRow` still gets the raw line because the row
+  hashes are taken over it. Hence `delimiter` is a required option, not a default.
+- **`importFile(table, columns, filePath, alterValues)` is kept, with its exact signature**,
+  as a thin wrapper that builds a positional `mapRow` from `getImportSchema()`,
+  `buildValues()` and the caller's `alterValues` hook. So the three FCC importers are
+  **not modified at all** — the live weekly pipeline keeps its existing entry point. The CA
+  importers call `importDelimitedFile` directly.
+
+`buildValues()` stays private rather than being exported for the CA importers. Its contract
+is positional (source field N → `columns[N]`), which does not fit a conditional mapping, and
+its silent truncation to the column length is the wrong behaviour for the CA import: the
+columns in §4.3 were widened to measured maxima, so a field that outgrows one should fail
+loudly rather than be cut.
+
+Header handling is `skipFirstLine` rather than sniffing for the literal `callsign;...`
 header, so a future header change cannot silently import a data-shaped header row.
 
-Note `crlfDelay: Infinity` already handles the CRLF line endings, and the existing
-`.trim()` per field covers the right-padding in `first_name`.
+The core now also drops blank lines, which keeps the three CA importers from each needing
+the same guard. `crlfDelay: Infinity` already handles the CRLF line endings, and the
+existing `.trim()` per field covers the right-padding in the ISED `first_name`.
+
+**Verified against the real FCC files** (`downloads/*.dat`, 1.69M lines each) that both
+behaviour changes are no-ops for the existing path: **zero blank lines** in HD, EN or AM,
+and a maximum `unique_system_identifier` length of **7**, comfortably inside the new
+`varchar(10)` (§4.1) — so the truncation `buildValues()` now applies to that column, which
+`decimal` was exempt from, cannot bite. Field counts are fixed at 59, 30 and 18.
+
+Not verified: no import has been *run*. The insert path needs a database, and the §4.9 DDL
+has not been applied yet.
 
 ### 5.2 `sql-updates.ts`
 
@@ -812,7 +837,7 @@ Listed so nothing is lost, to be specified separately:
 **Modified**
 
 - `src/db/schema.ts` — §4.1, §4.2, §4.3, §4.7, **done**
-- `src/lib/imports/import-helper.ts` — §5.1
+- `src/lib/imports/import-helper.ts` — §5.1, **done**
 - `src/lib/imports/import-en.ts` — set `country_code = 'US'`
 - `src/lib/imports/sql-updates.ts` — §5.2, §5.3, §6.2
 - `src/lib/imports/check-import.ts`, `src/lib/constants.ts` — §5.5
