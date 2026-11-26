@@ -5,6 +5,9 @@ import { Command } from "commander";
 import { importHd } from "./lib/imports/import-hd.js";
 import { importAm } from "./lib/imports/import-am.js";
 import { importEn } from "./lib/imports/import-en.js";
+import { importCaHd } from "./lib/imports/import-ca-hd.js";
+import { importCaEn } from "./lib/imports/import-ca-en.js";
+import { importCaAm } from "./lib/imports/import-ca-am.js";
 import {
   deleteInactiveAddresses,
   deleteInactiveLocations,
@@ -68,6 +71,27 @@ program
   .description("Import am file into table")
   .action(run(async () => {
     await importAm();
+  }));
+
+program
+  .command("import-ca-hd")
+  .description("Import Canadian licence file into the hd table")
+  .action(run(async () => {
+    await importCaHd();
+  }));
+
+program
+  .command("import-ca-en")
+  .description("Import Canadian licence file into the en table")
+  .action(run(async () => {
+    await importCaEn();
+  }));
+
+program
+  .command("import-ca-am")
+  .description("Import Canadian licence file into the am table")
+  .action(run(async () => {
+    await importCaAm();
   }));
 
 program

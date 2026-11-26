@@ -50,6 +50,14 @@ Trimmed maximum field widths, and the qualification distribution:
 | 17 | `club_prov_cd` | 2 | |
 | 18 | `club_postal_code` | 6 | |
 
+**Those maxima are byte lengths**, measured with `awk`, so the fields holding accented
+characters are shorter in characters: `address_line` is 70 characters at its longest, not
+73, and the joined club name 115, not 120. The column widths in §4.3 were picked from the
+byte figures, which makes them conservative — they still fit comfortably — so nothing
+changes. Confirmed after importing: `CHAR_LENGTH` maxima come out at 33, 30, 35, 115 and
+70, which is the arithmetic working out exactly and is itself a check that the file is being
+read as UTF-8 rather than latin1.
+
 Postal code shapes: 70,812 individual rows are `A1A1A1` (no space), 16 are `A1A 1A1`,
 21,387 are blank, and ~65 are malformed (`ABC1A1`, `A1A1AB`, `A999A1`). Club postal codes
 are effectively all `A1A1A1`.
@@ -204,6 +212,54 @@ all three. `updateHash` then computes
 `total_hash = SHA1(CONCAT(hd.row_hash, en.row_hash, am.row_hash))`, i.e. the same hash
 three times. That is harmless: any change to a source line still changes `total_hash`,
 which is all the change detection in `updateLicenses` needs.
+
+Confirmed after importing: for all 92,263 callsigns the three `row_hash` values are equal.
+
+### 3.2 The importers (implemented and run)
+
+`import-ca-hd.ts`, `import-ca-en.ts` and `import-ca-am.ts`, with the field positions,
+file path, delimiter and the shared helpers in `import-ca-helper.ts`. Each calls
+`importDelimitedFile` (§5.1) with `skipFirstLine: true` and `delimiter: ";"`. Commands
+`import-ca-hd`, `import-ca-en` and `import-ca-am`.
+
+**The three must agree on which rows they skip.** The SQL that follows an import INNER
+JOINs the staging tables on `unique_system_identifier`, so a row one importer dropped and
+another kept would not fail — it would silently never reach `ham_station`. So the rule
+lives in one place, `caCallsign()`, and is the only thing any of them skips on. In
+particular, a row with no recognised qualification is kept in `fcc_license_am` with a null
+`operator_class` rather than dropped, which would otherwise lose the station entirely.
+(No row in the current file hits either case.)
+
+`fcc_license_en.country_code` is set explicitly to `'CA'`. It has to be: the column is
+`NOT NULL DEFAULT 'US'` (§4.2), so omitting it would quietly label every Canadian row
+American. That is the one place the convenient default is a hazard rather than a help.
+
+**Run against the dev database** on the 2026-11-21 file, 92,263 rows into each table in
+8s, 6s and 3s. Everything checked matched what §1 predicts from the raw file:
+
+| Check | Result |
+| --- | --- |
+| Rows per table | 92,263, the file's 92,264 lines less the header |
+| `operator_class` | `a` 34,025 · `bh` 42,553 · `b` 15,685, no nulls |
+| `applicant_type_code` | `I` 89,032 · `C` 3,231 |
+| `country_code` | `CA` on all 92,263 |
+| Distinct `address_hash` | 60,659 |
+| Rows with empty street | 20,299, sharing exactly 14 hashes (§1.1) |
+| `row_hash` equal across the three tables | all 92,263 |
+| `am.callsign` left null per §3 | 0 populated; `hd.call_sign` 92,263 |
+| Longest values | 33 / 30 / 35 / 115 / 70 characters — nothing truncated |
+
+Spot-checked six rows field by field against their source lines, chosen to cover each
+branch: an Advanced holder who also holds Basic (`D` beating `A`), a Basic-only holder, a
+Basic-with-Honours-only holder (`E` with no `A`), a row with no address but a province, and
+two clubs. Both clubs took the club's name and address while keeping the trustee's name
+(D1), including one where the individual address was populated and correctly discarded —
+the 2,291-row case — and accented names (`Guérin`) came back intact.
+
+Upper-casing the postal code is not cosmetic: **39 rows carry a lowercase postal code** in
+the source, and without it those would have been stored lowercase and excluded by the
+well-formed-postcode check. 71,765 rows end up as a properly spaced `A1A 1A1`, which
+matches the file exactly once upper-casing is applied to it too.
 
 ---
 
@@ -850,7 +906,8 @@ Listed so nothing is lost, to be specified separately:
 
 **New files**
 
-- `src/lib/imports/import-ca-hd.ts`, `import-ca-en.ts`, `import-ca-am.ts`
+- `src/lib/imports/import-ca-hd.ts`, `import-ca-en.ts`, `import-ca-am.ts`,
+  `import-ca-helper.ts` — §3.2, **done**
 - `scripts/download-ca-data.sh`, `scripts/update-ca-data.sh`,
   `scripts/download-and-update-ca.sh`
 
@@ -865,7 +922,7 @@ Listed so nothing is lost, to be specified separately:
 - `src/lib/utils.ts` — `stripPoBox` §6.1; `addressesMatch` and `addPostalCodeComma` §6.4
   **done**
 - `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
-- `src/index.ts` — §5.6
+- `src/index.ts` — §5.6; the three `import-ca-*` commands **done**
 - `scripts/update-fcc-data.sh`, `scripts/download-and-update.sh` — country arguments, lock
 
 **Database**
