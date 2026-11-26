@@ -96,6 +96,15 @@ export function addPostalCodeComma(address: string): string {
 
 export function stripPoBox(street: string): string {
   // Some addresses are like 123 ABC St, PO Box 100. Remove the PO Box.
-  const match = street.match(/,\s*?((po)|(p\.o\.))\s+?box\s.*$/i);
+  //
+  // The French forms are here for the Canadian data: "123 Rue X, C.P. 75". They cannot
+  // affect US addresses, which never carry them, so the English alternatives are left
+  // exactly as they were — broadening those to catch "P O BOX" and "P.O.BOX" would change
+  // the string sent for existing US rows, and so possibly their coordinates. That is a
+  // separate decision, not a side effect of adding Canada.
+  const match = street.match(
+    /,\s*?(((po)|(p\.o\.))\s+?box\s|(c\.?\s*p\.?\s*\d)|((case|bo[iî]te)\s+postale)).*$/i,
+  );
+
   return match ? street.replace(match[0], '').trim() : street;
 }

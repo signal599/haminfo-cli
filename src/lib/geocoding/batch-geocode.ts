@@ -2,7 +2,7 @@ import { and, eq, inArray, SQL } from "drizzle-orm";
 import { MySqlColumn } from "drizzle-orm/mysql-core";
 import { hamAddress, hamLocation } from "../../db/schema.js";
 import { closeDb, getDb } from "../db-helper.js";
-import { GEOCODE_STATUS_NOT_FOUND, GEOCODE_STATUS_NOT_FOUND_RAW_ADDRESS, GEOCODE_STATUS_PENDING, GEOCODE_STATUS_SUCCESS } from "../constants.js";
+import { COUNTRY_CA, GEOCODE_STATUS_NOT_FOUND, GEOCODE_STATUS_NOT_FOUND_RAW_ADDRESS, GEOCODE_STATUS_PENDING, GEOCODE_STATUS_SUCCESS } from "../constants.js";
 import logger from "../logger.js";
 import { addPostalCodeComma, addressesMatch, isEnvEnabled, stripPoBox } from "../utils.js";
 import { geocodeAddress, geocodeResult } from "../types.js";
@@ -296,6 +296,7 @@ type addressRow = {
   city: string | null;
   state: string | null;
   zip: string | null;
+  countryCode: string | null;
   geocodeStatus: number | null;
 }
 
@@ -367,6 +368,7 @@ export async function geocodeByAddressId(id: number): Promise<oneAddressResult |
         city: hamAddress.addressLocality,
         state: hamAddress.addressAdministrativeArea,
         zip: hamAddress.addressPostalCode,
+        countryCode: hamAddress.addressCountryCode,
         geocodeStatus: hamAddress.geocodeStatus,
         noGeocode: hamAddress.noGeocode,
       })
@@ -404,6 +406,7 @@ async function selectAddresses(where: SQL | undefined, orderBy: (SQL | MySqlColu
       city: hamAddress.addressLocality,
       state: hamAddress.addressAdministrativeArea,
       zip: hamAddress.addressPostalCode,
+      countryCode: hamAddress.addressCountryCode,
       geocodeStatus: hamAddress.geocodeStatus,
     })
     .from(hamAddress)
@@ -412,20 +415,39 @@ async function selectAddresses(where: SQL | undefined, orderBy: (SQL | MySqlColu
     .limit(limit);
 }
 
+/**
+ * Builds the single-string address sent to Geocodio.
+ *
+ * One format for both countries — street, city, area, postal code, country — with only
+ * two country-dependent values. See plan §6.1, which was settled by hand testing:
+ *
+ * - The country must be spelled out. "CA" is read as California.
+ * - The comma before the postal code helps, and matters most for Canada, where the postal
+ *   code contains a space of its own. It is used for both countries so there is one format
+ *   to reason about, and addPostalCodeComma() puts it back when an address comes round
+ *   again via Google's cleanup.
+ * - US ZIPs are still cut to five digits. Canadian postal codes go whole.
+ */
 function buildAddressMap(rows: addressRow[]): Map<number, geocodeAddress> {
   const result = new Map<number, geocodeAddress>();
 
   rows.forEach(address => {
-    const parts: string[] = [];
-    parts.push(stripPoBox(address.street || ""));
-    parts.push(address.city || "");
-    const zip = (address.zip || "").substring(0, 5);
-    parts.push(`${address.state || ""} ${zip}`);
-    parts.push('USA');
+    const isCanada = address.countryCode === COUNTRY_CA;
+    const postalCode = address.zip || "";
+
+    const parts = [
+      stripPoBox(address.street || ""),
+      address.city || "",
+      address.state || "",
+      isCanada ? postalCode : postalCode.substring(0, 5),
+      isCanada ? "Canada" : "USA",
+    ];
 
     result.set(address.id, {
       id: address.id,
-      address: parts.join(", "),
+      // Empty components are dropped rather than sent as empty segments, so a sparse
+      // address reads "HALIFAX, NS, Canada" and not ", HALIFAX, NS, , Canada".
+      address: parts.filter(part => part !== "").join(", "),
       originalStatus: address.geocodeStatus ?? GEOCODE_STATUS_PENDING,
     });
   });

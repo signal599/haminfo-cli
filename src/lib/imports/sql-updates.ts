@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { closeDb, getDb } from "../db-helper.js";
+import { COUNTRY_CA } from "../constants.js";
 import { assertCountryCode } from "../utils.js";
 import logger from "../logger.js";
 
@@ -187,24 +188,60 @@ export async function deleteInactiveLocations() {
   logger.info(msg);
 }
 
-export async function setPoBox() {
+/**
+ * Flags addresses that cannot usefully be geocoded, for one country.
+ *
+ * `AND no_geocode = 0` keeps it idempotent and cheap to re-run, and means a row already
+ * flagged by hand or as an opt-out is never re-examined.
+ *
+ * The rules differ by country and must not be crossed over: the US administrative areas
+ * below are military and territory codes that mean nothing in Canada, and the Canadian
+ * rules below would change which US addresses are excluded. So the country is required and
+ * scopes the statement.
+ */
+export async function setPoBox(countryCode: string) {
+  const country = assertCountryCode(countryCode);
   const db = await getDb();
 
-  const rawSql = `
-    UPDATE ham_address
-    SET no_geocode = 1
-    WHERE (
-      address__address_line1 LIKE 'PO Box%'
-      OR address__address_line1 LIKE 'P.O. Box%'
-      OR address__administrative_area IN ('AA', 'AE', 'AP', 'AS', 'GU')
-    )
-    AND no_geocode = 0
-  `;
+  const result = country === COUNTRY_CA
+    ? await db.execute(sql`
+        UPDATE ham_address
+        SET no_geocode = 1
+        WHERE address__country_code = ${country}
+        AND no_geocode = 0
+        AND (
+          -- Canadian amateurs may withhold their street address, and about 22% do. There
+          -- is nothing to geocode, and these rows are shared by ~20k stations, so left
+          -- alone they would resolve to a handful of province centroids and stack every
+          -- one of those stations on a dozen points.
+          COALESCE(address__address_line1, '') = ''
+          -- PO boxes, in the many ways the file writes them: PO BOX, P.O. BOX, P O BOX,
+          -- P.O.BOX, P.O BOX, C.P., CP, and the French spelled-out forms. REGEXP is case
+          -- insensitive under this collation.
+          --
+          -- Anchored to the start, which mirrors the US rule below. An address whose
+          -- street comes first and box second is therefore not flagged, and stripPoBox
+          -- drops the box at geocode time. But one that leads with the box and then gives
+          -- a street — "P.O. Box 237 195 Granville St." — is flagged and so never
+          -- geocoded, even though the street is usable. That costs 384 of the 2,486
+          -- addresses this flags; see plan §6.2 for the measurement and the fix that was
+          -- deferred.
+          OR address__address_line1 REGEXP '^[[:space:]]*(P[.[:space:]]*O[.[:space:]]*BOX|C[.[:space:]]*P[.[:space:]]*[0-9]|(CASE|BOITE|BOÎTE)[[:space:]]+POSTALE)'
+        )`)
+    : await db.execute(sql`
+        UPDATE ham_address
+        SET no_geocode = 1
+        WHERE address__country_code = ${country}
+        AND no_geocode = 0
+        AND (
+          address__address_line1 LIKE 'PO Box%'
+          OR address__address_line1 LIKE 'P.O. Box%'
+          OR address__administrative_area IN ('AA', 'AE', 'AP', 'AS', 'GU')
+        )`);
 
-  const result = await db.execute(sql.raw(rawSql));
   await closeDb();
 
-  const msg = `${result[0].affectedRows} addresses set as no geocode`;
+  const msg = `${result[0].affectedRows} ${country} addresses set as no geocode`;
   console.log(msg);
   logger.info(msg);
 }

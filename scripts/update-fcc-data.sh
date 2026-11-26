@@ -32,7 +32,7 @@ dist/index.js import-fcc-new-addresses
 dist/index.js delete-fcc-inactive US
 dist/index.js delete-fcc-inactive-addresses
 dist/index.js delete-fcc-inactive-locations
-dist/index.js set-po-box
+dist/index.js set-po-box US
 
 dist/index.js truncate-table hd
 dist/index.js truncate-table en

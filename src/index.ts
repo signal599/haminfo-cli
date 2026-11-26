@@ -163,9 +163,10 @@ program
 
 program
   .command("set-po-box")
-  .description("Set PO Box")
-  .action(run(async () => {
-    await setPoBox();
+  .description("Flag addresses of one country that cannot usefully be geocoded")
+  .argument("<string>", "country code: US or CA")
+  .action(run(async (country) => {
+    await setPoBox(country);
   }));
 
   program

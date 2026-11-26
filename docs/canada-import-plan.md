@@ -673,7 +673,7 @@ That is simpler than the per-country branch this section first assumed.
 207 Cresthaven Drive, HALIFAX, NS, B3M 4B5, Canada
 ```
 
-#### Changes
+#### Changes (implemented)
 
 - `selectAddresses` and `geocodeByAddressId` select `hamAddress.addressCountryCode`, and
   `addressRow` gains the field.
@@ -683,12 +683,31 @@ That is simpler than the per-country branch this section first assumed.
 - Omit empty components instead of pushing blanks, so a sparse address gives
   `HALIFAX, NS, Canada` rather than `, HALIFAX, NS, , Canada`. This also changes US strings
   that have an empty component — see below.
-- `stripPoBox`'s regex (`/,\s*?((po)|(p\.o\.))\s+?box\s.*$/i`) should also strip `C.P.`
-  and `CASE POSTALE` suffixes, for the CA addresses that carry a box after a street
-  address.
+- `stripPoBox` also strips the French `C.P.`, `CP`, `CASE POSTALE` and `BOÎTE POSTALE`
+  suffixes. The English alternatives are left exactly as they were: broadening them to
+  catch `P O BOX` and `P.O.BOX` would change the string sent for existing US rows, and so
+  possibly their coordinates — a separate decision, not a side effect of adding Canada.
+  The French forms cannot affect US addresses, which never carry them. Also unchanged: all
+  of these require a comma, so a dash-separated box
+  (`9 CHEMIN LAC SAVARD - C.P. 123`, 9 rows) is still not stripped.
 
 The existing batch mixes countries freely in one request, which Geocodio accepts, so no
 change to batching or ordering.
+
+**Verified through the real code path** with `geocode-by-address-id` against the imported
+dev data:
+
+```
+188 MILLWOOD DRIVE, MIDDLE SACKVILLE, NS, B4E 2X8, Canada
+168 DUGUAY, LA MALBAIE, QC, G5A 1B4, Canada
+NS, Canada                                  <- the addressless case, and no_geocode = 1
+4840 LEIST RD, AMANDA, OH, 43102, USA       <- US regression: comma added, ZIP still 5
+```
+
+The addressless row shows the empty-component filtering doing its job: `NS, Canada` rather
+than `, , NS, , Canada`. The first of those was sent to Geocodio and came back
+`accuracy_type: rooftop`, `accuracy: 1`, inside the accepted set — so a Canadian address
+built by this code geocodes successfully end to end, not just in the hand testing.
 
 #### Two consequences to be aware of
 
@@ -707,21 +726,56 @@ variable, so a future version bump needs no code change. **Already implemented**
 Once CA rows are in the database, `geocode-by-address-id` re-checks all of this through the
 real code path.
 
-### 6.2 `setPoBox` — must also catch the no-address rows
+### 6.2 `setPoBox` — must also catch the no-address rows (implemented)
 
-Two gaps for CA:
+`setPoBox(countryCode)` with a country-scoped `WHERE` and two separate rule sets. The US
+rules — including the `AA`/`AE`/`AP`/`AS`/`GU` military and territory areas, which mean
+nothing in Canada — are untouched, and the existing `AND no_geocode = 0` is kept, so the
+statement stays idempotent and never revisits a row flagged by hand or as an opt-out. The
+CA rules cover:
 
-1. **No address at all.** The 20,299 rows with blank street, city and postal code (14
-   distinct `ham_address` rows) would be geocoded as `, , ON , Canada` and resolve to a
-   province centroid, stacking ~20k stations on a dozen points. Every CA address row with
-   a blank `address__address_line1` must get `no_geocode = 1`.
-2. **PO box spellings.** Add `P O BOX%`, `P.O.BOX%`, `P.O BOX%`, `C.P.%`, `CP %` and
-   `CASE POSTALE%` to the pattern list for CA rows (~3,279 rows).
+1. **No address at all.** The 20,299 rows with blank street, city and postal code, which
+   collapse into 14 `ham_address` rows. Left unflagged they would be geocoded as
+   `ON, Canada` and resolve to a province centroid, stacking ~20k stations on a dozen
+   points.
+2. **PO box spellings**, via one `REGEXP` rather than a list of `LIKE`s: `PO BOX`,
+   `P.O. BOX`, `P O BOX`, `P.O.BOX`, `P.O BOX`, `C.P.`, `CP` and the spelled-out
+   `CASE/BOITE POSTALE`. `REGEXP` is case-insensitive under this collation.
 
-The US rules — including the `AA`/`AE`/`AP`/`AS`/`GU` administrative areas — stay as they
-are and must not be applied to CA rows, where those codes mean nothing. Proposal: keep one
-`setPoBox(countryCode)` function with a country-scoped `WHERE`, preserving the existing
-`AND no_geocode = 0` so the statement stays idempotent and cheap.
+**Run on dev: 2,500 CA addresses flagged** — 14 blank-street and 2,486 PO boxes — leaving
+58,159 of the 60,659 geocodable. `set-po-box US` then reported 0, confirming both the
+country scoping and the idempotency, and the US counts (731,056 open / 49,774 flagged) were
+unchanged.
+
+#### A measured limitation, deferred
+
+The PO box rule is anchored to the start of the address, mirroring the US rule. That is
+right for an address whose street comes first and box second — it is not flagged, and
+`stripPoBox` drops the box at geocode time. But it is wrong for one that leads with the box
+and then gives a street:
+
+```
+P.O. Box 237 195 Granville St.
+C.P. 158, 10, COTE KENNEDY
+PO BOX 1178 10885 SEA VISTA ROAD
+```
+
+These are flagged, so never geocoded, even though the street is perfectly usable.
+**Measured: 384 of the 2,486**, or 0.6% of Canadian addresses. The same limitation has
+always applied to the US rule, so this is inherited rather than new, but Canadian data
+writes addresses this way more often.
+
+Fixing it properly needs two coordinated changes, which is why it was not done here:
+
+- `setPoBox` would flag a leading box only when nothing street-like follows. A workable
+  test is "the line has a second number group" — it correctly keeps all eight sampled
+  box-plus-street addresses and still flags `PO BOX 2135`, `PO Box 2566 Station Terminal`
+  and `PO BOX 456 STN MAIN`.
+- `stripPoBox` would have to strip a *leading* box too, since otherwise the rescued
+  addresses reach Geocodio with the box still in front. That change reaches US addresses
+  in forms the US `LIKE` does not flag, so it is not Canada-only.
+
+Worth doing, but as its own change with its own verification, not folded into this one.
 
 ### 6.3 `GEOCODIO_URL` (implemented)
 
@@ -955,12 +1009,12 @@ Listed so nothing is lost, to be specified separately:
 - `src/db/schema.ts` — §4.1, §4.2, §4.3, §4.7, **done**
 - `src/lib/imports/import-helper.ts` — §5.1, **done**
 - `src/lib/imports/import-en.ts` — set `country_code = 'US'`
-- `src/lib/imports/sql-updates.ts` — §5.2 and §5.3 **done**; `setPoBox` §6.2 still to do
+- `src/lib/imports/sql-updates.ts` — §5.2, §5.3 and `setPoBox` §6.2, **done**
 - `src/lib/constants.ts`, `src/lib/utils.ts` — country codes and `assertCountryCode`,
   **done**
 - `src/lib/imports/check-import.ts`, `src/lib/constants.ts` — §5.5
-- `src/lib/geocoding/batch-geocode.ts` — §6.1; retry comparison §6.4 **done**
-- `src/lib/utils.ts` — `stripPoBox` §6.1; `addressesMatch` and `addPostalCodeComma` §6.4
+- `src/lib/geocoding/batch-geocode.ts` — §6.1 and the retry comparison §6.4, **done**
+- `src/lib/utils.ts` — `stripPoBox` §6.1, `addressesMatch` and `addPostalCodeComma` §6.4,
   **done**
 - `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
 - `src/index.ts` — §5.6; the three `import-ca-*` commands **done**
