@@ -16,7 +16,12 @@ export const EXPORT_STATUS_FAILED = 3;
 
 export const EXPORT_STALE_TIMEOUT_MINUTES = 30;
 
-// Each FCC file holds around 1.6 million rows and is not expected to shrink.
-// A count below this means the download or import went wrong, and the
-// destructive updates that follow must not run against it.
-export const MIN_IMPORT_ROWS = 1_500_000;
+// Row-count floors for a freshly imported staging table, per country. A count below the
+// floor means the download or import went wrong, and the destructive updates that follow
+// must not run against it.
+//
+// Each FCC file holds around 1.69 million rows and is not expected to shrink.
+export const MIN_IMPORT_ROWS_US = 1_500_000;
+// The ISED file held 92,263 rows in November 2026 — one file, and far smaller than the
+// FCC set, so it needs a floor of its own or a Canadian import fails the US one.
+export const MIN_IMPORT_ROWS_CA = 80_000;

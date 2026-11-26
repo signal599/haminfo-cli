@@ -3,6 +3,11 @@
 set -eo pipefail
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+APP_ROOT=$SCRIPT_DIR/..
+
+# Hold the shared import lock for the whole run: this and the Canadian run write the same
+# staging tables. See import-lock.sh.
+. "$SCRIPT_DIR/import-lock.sh"
 
 cd $SCRIPT_DIR
 ./download-fcc-data.sh

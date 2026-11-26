@@ -581,14 +581,21 @@ import:
 SELECT callsign, COUNT(*) FROM ham_station GROUP BY callsign HAVING COUNT(*) > 1;
 ```
 
-### 5.5 `check-import.ts`
+### 5.5 `check-import.ts` (implemented)
 
 `MIN_IMPORT_ROWS = 1_500_000` would reject a 92k CA import and, with `set -e`, stop the
-script — which is the safe failure, but it blocks the feature. Add a second floor
-(`MIN_IMPORT_ROWS_CA`, suggested 80,000 against the observed 92,263) and have
-`checkImportCounts(countryCode)` pick between them. The gate's purpose — refusing to let
-the destructive steps run against a short or empty import — is unchanged and applies to
-the CA run just as much.
+script — the safe failure, but it blocks the feature. The constant is now
+`MIN_IMPORT_ROWS_US = 1_500_000` and `MIN_IMPORT_ROWS_CA = 80_000` (against the observed
+92,263), with `checkImportCounts(countryCode)` picking between them. The gate's purpose —
+refusing to let the destructive steps run against a short or empty import — is unchanged
+and applies to the CA run just as much. The two files differ in size by more than an order
+of magnitude, so one shared floor would either wave a broken FCC import through or reject
+every Canadian one.
+
+Verified on dev against the imported Canadian data: `check-import-counts CA` passes with
+92,263 rows per table, and `check-import-counts US` on the same data fails every table
+with `below the US minimum of 1500000` and exits non-zero — so the floor bites in both
+directions.
 
 ### 5.6 `index.ts` commands
 
@@ -894,17 +901,34 @@ this change.
 
 ## 7. Scripts and scheduling
 
-### 7.1 `scripts/download-ca-data.sh` (new)
+### 7.1 `scripts/download-ca-data.sh` (implemented, untested)
 
 Mirrors `download-fcc-data.sh`:
 
 - `rm -f amateur_delim.zip amateur_delim.txt` in `downloads/`
 - `curl --fail --location --show-error --retry 3 --retry-delay 30 <url> --remote-name`
-- size floor check (set `MIN_ZIP_BYTES` from the real size measured on the server, §1.2)
+- size floor check
 - `unzip -tq` integrity check before extracting
 - `unzip -o amateur_delim.zip amateur_delim.txt`
 
-### 7.2 `scripts/update-ca-data.sh` (new)
+**This is the one piece nothing has exercised.** The ISED host still resets the TLS
+connection from the development Mac (`curl: (35) Recv failure`), on a second attempt days
+after the first, so the download has never run from here. Syntax-checked only; **run it
+once by hand on the server** before trusting the cron.
+
+`MIN_ZIP_BYTES` is therefore **1,500,000, an estimate rather than a measurement**: zipping
+the three November 2026 files locally came to 2.3MB, and the floor sits well under that so
+a slow-growing or slightly-shrinking archive cannot trip it, while still being orders of
+magnitude above any HTML error page. Tighten it once a real archive has been seen on the
+server. `check-import-counts CA` (§5.5) is the second line of defence if it is ever too
+loose.
+
+The new scripts rely on `set -eo pipefail` alone and carry no explicit `$?` checks. The
+sibling FCC scripts check `$?` after each command as well, which with `set -e` never runs,
+since the shell has already exited. The duplication was not copied into the new ones; the
+existing scripts were left alone.
+
+### 7.2 `scripts/update-ca-data.sh` (implemented)
 
 Same shape and ordering as `update-fcc-data.sh`, including `set -eo pipefail` and the `ERR`
 trap, because the same argument applies — the later steps are destructive and must not run
@@ -932,19 +956,44 @@ The `import-fcc-*` command names are reused as-is: they operate on whatever the 
 tables hold. Renaming them to drop `fcc` would be clearer but churns the existing script
 and the deployment; worth doing separately if at all.
 
-### 7.3 Mutual exclusion (required)
+**Checked mechanically**, since these scripts run unattended and a typo would only surface
+in a cron run: every `dist/index.js <command>` in both update scripts resolves to a real
+command, and all three commands that now require a country have one in both. Confirmed too
+that those three refuse to run without it (`error: missing required argument`), which is
+what makes the required argument a guard rather than a formality — the FCC script would
+have broken loudly, not silently, had it not been updated alongside.
+
+The whole script has not been run end to end. Its steps have all been run individually
+against dev (§3.2, §5.2, §5.3, §6.2), but not in sequence from the script, because it ends
+in `revalidate-cache`, which posts to the configured ham-next endpoint.
+
+### 7.3 Mutual exclusion (implemented)
 
 The two runs share three truncating tables. If the CA cron starts while the FCC run is
 between its import and its deletes, the FCC deletes see CA data and wipe the US stations —
 exactly the failure §5.3 guards against, but arriving by a different route, and the country
 argument does not help.
 
-Both `download-and-update.sh` and `download-and-update-ca.sh` should take the same
-exclusive `flock` on a single lock file (`logs/import.lock`), using the pattern already in
-`geocode.sh`: hold it on a file descriptor so the kernel releases it even if the run is
-killed. Unlike `geocode.sh`, the loser should **wait** rather than skip — a skipped weekly
-import means a week of stale data. `flock -w <seconds>` with a generous timeout, logging a
-warning when it has to wait.
+Both `download-and-update.sh` and `download-and-update-ca.sh` source
+`scripts/import-lock.sh`, which takes an exclusive `flock` on `logs/import.lock` on fd 9,
+following the pattern in `geocode.sh`: held on a file descriptor, so the kernel releases it
+when the run exits however it exits, and it cannot go stale. Being sourced rather than run
+is what lets the lock outlive the acquiring code and cover the caller's whole run.
+
+Unlike `geocode.sh` the loser **waits** rather than skipping — a skipped weekly import
+means a week of stale data, where waiting only delays it. It tries `flock -n` first so the
+wait is only announced when it actually happens, then waits up to
+`IMPORT_LOCK_WAIT_SECONDS` (default 3600, overridable from the environment) before giving
+up non-zero.
+
+Where `flock` is absent — it is util-linux, so present on the Ubuntu server but not on
+macOS — the run continues with a warning on stderr rather than failing, matching
+`geocode.sh`. **This means the lock is unexercised on the development Mac**: only the
+fallback branch runs there, so the locking itself is verified by inspection and by the
+`geocode.sh` precedent, not by a test.
+
+The messages go to stderr rather than through `write-log`, because the wrapper scripts do
+not source `setup-node.sh` and so have no node available; cron captures stderr.
 
 **Decided:** the two crons run on different days, which is the primary guard — the lock
 should never be contended in normal operation. It stays as a backstop, because the cost of
@@ -1002,7 +1051,8 @@ Listed so nothing is lost, to be specified separately:
 - `src/lib/imports/import-ca-hd.ts`, `import-ca-en.ts`, `import-ca-am.ts`,
   `import-ca-helper.ts` — §3.2, **done**
 - `scripts/download-ca-data.sh`, `scripts/update-ca-data.sh`,
-  `scripts/download-and-update-ca.sh`
+  `scripts/download-and-update-ca.sh`, `scripts/import-lock.sh` — §7, **done**
+  (`download-ca-data.sh` syntax-checked only; see §7.1)
 
 **Modified**
 
@@ -1012,13 +1062,26 @@ Listed so nothing is lost, to be specified separately:
 - `src/lib/imports/sql-updates.ts` — §5.2, §5.3 and `setPoBox` §6.2, **done**
 - `src/lib/constants.ts`, `src/lib/utils.ts` — country codes and `assertCountryCode`,
   **done**
-- `src/lib/imports/check-import.ts`, `src/lib/constants.ts` — §5.5
+- `src/lib/imports/check-import.ts` — §5.5, **done**
 - `src/lib/geocoding/batch-geocode.ts` — §6.1 and the retry comparison §6.4, **done**
 - `src/lib/utils.ts` — `stripPoBox` §6.1, `addressesMatch` and `addPostalCodeComma` §6.4,
   **done**
 - `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
-- `src/index.ts` — §5.6; the three `import-ca-*` commands **done**
-- `scripts/update-fcc-data.sh`, `scripts/download-and-update.sh` — country arguments, lock
+- `src/index.ts` — §5.6, **done**
+- `scripts/update-fcc-data.sh` — country arguments, **done**
+- `scripts/download-and-update.sh` — shared lock, **done**
+- `CLAUDE.md` — the second cron script and the lock, **done**
+
+**Still to do**
+
+- `src/lib/imports/import-en.ts` — set `country_code = 'US'` explicitly (§4.2). The column
+  defaults to `'US'`, so this is for clarity, not correctness.
+- §6.2's deferred fix for the 384 leading-box addresses.
+- Run `download-ca-data.sh` once by hand on the server (§7.1), and tighten
+  `MIN_ZIP_BYTES` from the real archive size.
+- Apply §4.9 on the server and add `GEOCODIO_URL` to its `.env` (§6.3).
+- Add the Canadian cron entry, on a different day from the FCC one (§7.3).
+- §9, the ham-next changes.
 
 **Database**
 

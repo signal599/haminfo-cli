@@ -111,9 +111,10 @@ program
 
 program
   .command("check-import-counts")
-  .description("Verify the imported FCC tables are fully populated")
-  .action(run(async () => {
-    if (!(await checkImportCounts())) {
+  .description("Verify the imported staging tables are fully populated for one country")
+  .argument("<string>", "country code: US or CA")
+  .action(run(async (country) => {
+    if (!(await checkImportCounts(country))) {
       process.exitCode = 1;
     }
   }));

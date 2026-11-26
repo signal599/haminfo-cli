@@ -23,7 +23,7 @@ dist/index.js import-am
 
 # Gate: refuse to touch ham_station and friends unless all three imports landed
 # a plausible number of rows. Exits non-zero, and set -e stops the script here.
-dist/index.js check-import-counts
+dist/index.js check-import-counts US
 
 dist/index.js update-hash
 dist/index.js import-fcc-update

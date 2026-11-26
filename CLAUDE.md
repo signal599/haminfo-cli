@@ -13,7 +13,10 @@
 - Various commands are defined in index.ts. Run with `pnpm run dev <command>` for dev or `dist/index.js <command>` in production.
 
 ## Scripts
-- `scripts/download-and-update.sh` run weekly by cron.
+- `scripts/download-and-update.sh` run weekly by cron. Imports the FCC (US) data.
+- `scripts/download-and-update-ca.sh` run weekly by cron, on a different day. Imports the
+  ISED (Canadian) data. Both write the same `fcc_license_*` staging tables and take a
+  shared lock (`scripts/import-lock.sh`) so they can never overlap.
 - `scripts/geocode.sh` run hourly by cron.
 - `scripts/export.sh` run every 5 minutes by cron to check for export jobs requested by ham-next users.
 
