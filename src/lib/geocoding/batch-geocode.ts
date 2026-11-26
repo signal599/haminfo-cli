@@ -1,8 +1,8 @@
-import { and, eq, inArray, SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, SQL } from "drizzle-orm";
 import { MySqlColumn } from "drizzle-orm/mysql-core";
 import { hamAddress, hamLocation } from "../../db/schema.js";
 import { closeDb, getDb } from "../db-helper.js";
-import { COUNTRY_CA, GEOCODE_STATUS_NOT_FOUND, GEOCODE_STATUS_NOT_FOUND_RAW_ADDRESS, GEOCODE_STATUS_PENDING, GEOCODE_STATUS_SUCCESS } from "../constants.js";
+import { COUNTRY_CA, COUNTRY_US, GEOCODE_STATUS_NOT_FOUND, GEOCODE_STATUS_NOT_FOUND_RAW_ADDRESS, GEOCODE_STATUS_PENDING, GEOCODE_STATUS_SUCCESS } from "../constants.js";
 import logger from "../logger.js";
 import { addPostalCodeComma, addressesMatch, isEnvEnabled, stripPoBox } from "../utils.js";
 import { geocodeAddress, geocodeResult } from "../types.js";
@@ -305,19 +305,41 @@ async function getAddresses(): Promise<Map<number, geocodeAddress>> {
   const cleanupEnabled = isEnvEnabled("GEOCODE_ADDRESS_CLEANUP_ENABLED");
 
   // Query 1: forward geocoding. New (PENDING) addresses always; when cleanup is on, also
-  // the raw-address failures parked while it was off. geocode_status ascending keeps
-  // PENDING (0) ahead of NOT_FOUND_RAW_ADDRESS (2), so fresh imports take priority over
-  // the retry backlog; state is secondary so progress can be watched by state.
+  // the raw-address failures parked while it was off.
+  //
+  // Ordering, in priority order:
+  //
+  //   1. geocode_status ascending, so PENDING (0) comes before
+  //      NOT_FOUND_RAW_ADDRESS (2) and fresh imports beat the retry backlog.
+  //   2. country, US before Canada. The weekly FCC import creates a modest number of
+  //      PENDING rows, which this clears first; the much larger Canadian backlog then
+  //      gets whatever capacity is left, so it works through over weeks without ever
+  //      delaying a US change by more than one batch.
+  //   3. administrative area, so progress can be watched by state or province.
+  //   4. id, to make the order total.
+  //
+  // Note the country ordering has to be spelled out: 'CA' sorts before 'US'
+  // alphabetically, so a plain ascending sort would do the opposite of what is wanted.
   const forwardStatuses = cleanupEnabled
     ? [GEOCODE_STATUS_PENDING, GEOCODE_STATUS_NOT_FOUND_RAW_ADDRESS]
     : [GEOCODE_STATUS_PENDING];
+
+  const countryPriority = sql`CASE ${hamAddress.addressCountryCode}
+    WHEN ${COUNTRY_US} THEN 0
+    WHEN ${COUNTRY_CA} THEN 1
+    ELSE 2 END`;
 
   const forwardRows = await selectAddresses(
     and(
       eq(hamAddress.noGeocode, 0),
       inArray(hamAddress.geocodeStatus, forwardStatuses),
     ),
-    [hamAddress.geocodeStatus, hamAddress.addressAdministrativeArea, hamAddress.id],
+    [
+      hamAddress.geocodeStatus,
+      countryPriority,
+      hamAddress.addressAdministrativeArea,
+      hamAddress.id,
+    ],
     batchSize,
   );
 

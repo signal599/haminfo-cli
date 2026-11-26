@@ -891,7 +891,55 @@ Minor, noted and left alone: where our own address truncates a US ZIP to 5 digit
 may return ZIP+4, so a retry can carry the longer form. Geocodio accepts both, and the
 extra precision is if anything an improvement.
 
-### 6.5 Out of scope
+### 6.5 Batch priority: US before Canada (implemented)
+
+Canada arrives as one lump of ~58k addresses to geocode, where the US side produces a
+modest trickle of changes once a week. Left to itself, the forward query's existing
+ordering would mix them, so a US change imported on Monday could sit behind tens of
+thousands of Canadian rows.
+
+The forward query (query 1 in `getAddresses`) now orders by, in priority order:
+
+1. `geocode_status` ascending, as before, so `PENDING` (0) beats
+   `NOT_FOUND_RAW_ADDRESS` (2) and fresh imports beat the retry backlog.
+2. **country, US before Canada.**
+3. administrative area, as before, so progress can be watched by state or province.
+4. `id`, to make the order total.
+
+The effect is that each weekly FCC import is cleared within an hour or two, and the
+Canadian backlog soaks up all the remaining capacity until it is done — expected to take
+a couple of months at the configured batch size — without ever delaying a US change by
+more than one batch. The rolling re-geocode (query 2) is untouched and still only gets
+what capacity is left after both.
+
+**Status comes before country, deliberately.** The other way round — country first — would
+put the US raw-address retry backlog ahead of fresh Canadian imports, which is the
+opposite of what is wanted: that backlog is by definition addresses that have already
+failed once.
+
+**The country order has to be spelled out.** `'CA'` sorts before `'US'` alphabetically, so
+ascending would do exactly the wrong thing. It is a `CASE` expression over the
+`COUNTRY_US`/`COUNTRY_CA` constants, which also means an unknown country sorts last rather
+than first.
+
+Verified on dev inside a rolled-back transaction, which is the only way to get US `PENDING`
+rows there — every US address is already geocoded. With three US rows forced to `PENDING`,
+three to the raw-retry status, and three Canadian rows pending, the order came out
+US pending, US pending, US pending, CA pending ×3, US raw ×3, and the real unrestricted
+query put the three US rows ahead of the Canadian backlog. The transaction was rolled back
+and the six US rows confirmed back at their original status.
+
+(One of those US rows is in administrative area `CA` — California — which is a neat
+reminder of why §6.1 spells the country out for Geocodio.)
+
+**Cost, measured:** the `CASE` means the ordering can no longer come from the
+`ham_address__forward` index, so the query plan gains a filesort — 80ms against 2ms before,
+over a range of ~115k candidate rows. That is once an hour, and it shrinks as the Canadian
+backlog is worked down. An index with a descending country column could avoid it, but it
+would bake the alphabetical accident into the schema for no practical gain, so it was not
+added.
+
+### 6.6 Out of scope
 
 `zip-geocode.ts` and the `zipcodes` table are US ZIP-specific. Canadian FSA (first three
 characters of the postal code) geocoding is a separate piece of work and is not part of
@@ -1063,7 +1111,8 @@ Listed so nothing is lost, to be specified separately:
 - `src/lib/constants.ts`, `src/lib/utils.ts` — country codes and `assertCountryCode`,
   **done**
 - `src/lib/imports/check-import.ts` — §5.5, **done**
-- `src/lib/geocoding/batch-geocode.ts` — §6.1 and the retry comparison §6.4, **done**
+- `src/lib/geocoding/batch-geocode.ts` — §6.1, the retry comparison §6.4 and the batch
+  priority §6.5, **done**
 - `src/lib/utils.ts` — `stripPoBox` §6.1, `addressesMatch` and `addPostalCodeComma` §6.4,
   **done**
 - `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
