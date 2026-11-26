@@ -2,7 +2,19 @@ import { boolean } from "drizzle-orm/gel-core";
 import { geocodeAddress, geocodeResult, requestResponse } from "../types.js";
 import logger from "../logger.js";
 
-const url = "https://api.geocod.io/v2/geocode";
+// Full endpoint URL including the API version, so the version can be changed from the
+// environment without a deploy. Read at call time rather than at module load so a missing
+// value fails with a clear message instead of sending a request to "undefined".
+function getUrl(): string {
+  const url = process.env.GEOCODIO_URL;
+
+  if (!url) {
+    throw new Error("GEOCODIO_URL is not set");
+  }
+
+  return url;
+}
+
 // Geocodio's precise forward-geocoding accuracy types. The coarse ones
 // (place, county, state) are deliberately excluded.
 const ACCEPTED_ACCURACY_TYPES = ["rooftop", "point", "range_interpolation", "nearest_rooftop_match", "intersection", "street_center"];
@@ -13,6 +25,10 @@ export async function geocode(addresses: unknown[]): Promise<requestResponse> {
     code: -1,
     data: null,
   } as requestResponse;
+
+  // Resolved outside the try: a missing GEOCODIO_URL is a configuration fault, and the
+  // empty catch below would turn it into an indistinguishable "response -1".
+  const url = getUrl();
 
   try {
     const response = await fetch(`${url}?api_key=${process.env.GEOCODIO_API_KEY}`, {

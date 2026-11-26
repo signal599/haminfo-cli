@@ -266,9 +266,12 @@ formula exactly as it is**. Changing the US input would re-hash 1.6M rows and ch
 ### 4.6 Postal code normalisation
 
 6-character codes get a space inserted after the third character (`B4E2X8` → `B4E 2X8`),
-which is the format Geocodio expects. Codes that already contain a space, and the ~65
+which is the correct Canadian format. Codes that already contain a space, and the ~65
 malformed ones, pass through unchanged after trimming and upper-casing. Width stays within
 `char(10)`.
+
+Geocodio accepts the code with or without the space (§6.1), so this is about storing the
+data correctly and displaying it correctly in ham-next, not about satisfying the geocoder.
 
 (The FCC importer's existing `12345-6789` ZIP+4 reformatting is untouched and must not run
 on CA rows.)
@@ -420,13 +423,63 @@ parts.push('USA');
 and it truncates the postal code to 5 characters. For CA rows this produces
 `..., ON B4E, USA`, which is wrong in both country and postal code.
 
-Changes:
+#### Verified against Geocodio
+
+Hand-tested with mixed US and Canadian addresses in one batch. Canadian results come back
+much the same as US ones. Both Canadian addresses tried returned `accuracy_type: rooftop`
+at `accuracy: 1`, against `rooftop` / `0.95` for the US address in the same batch — all
+inside the existing `ACCEPTED_ACCURACY_TYPES` list at `>= 0.8`, and the single- and
+component-form requests returned identical coordinates.
+
+**Decided: no Canadian variant of the accepted-types list.** Rural Canadian addresses were
+looked for specifically, via Google Maps, and essentially none turned up in the source
+data — so the clean-address evidence above is representative of what will actually be
+geocoded, and the remaining exposure (a result landing on an excluded `place`, `county` or
+`state` type) is too narrow to design around. If Canadian not-found rates come back higher
+than the US ones after the first full run, `geocode-by-address-id` on a sample is the way
+to check whether an accuracy type is the cause.
+
+Findings that shape the address string:
+
+- **The country must be `Canada`, spelled out.** `CA` is taken as California.
+- **The space in the postal code makes no difference** to Geocodio. Normalise it anyway
+  (§4.6), because it is the correct format for stored data — not because the geocoder needs
+  it.
+- **Put a comma between the province/state and the postal code**, which matters most when
+  the postal code contains a space. The US path does not do this today; tested with a comma
+  it works fine, so **apply it to both countries** for one consistent format.
+- **Keep single-string addresses.** Geocodio's component form (`street`, `city`,
+  `state_province`, `postal_code`, `country`) gives identical results and would remove any
+  ambiguity, but the Google cleanup step returns a cleaned address as a single string, so
+  one format throughout is simpler than converting between the two.
+
+#### The resulting format
+
+One shape for both countries:
+
+```
+street, city, state_or_province, postal_code, country
+```
+
+leaving just two country-dependent values — the country word (`USA` / `Canada`), and
+whether the postal code is cut to 5 characters (US, unchanged) or passed in full (CA).
+That is simpler than the per-country branch this section first assumed.
+
+```
+29 sleepy holw, Wilton, NH, 03086, USA
+207 Cresthaven Drive, HALIFAX, NS, B3M 4B5, Canada
+```
+
+#### Changes
 
 - `selectAddresses` and `geocodeByAddressId` select `hamAddress.addressCountryCode`, and
   `addressRow` gains the field.
-- `buildAddressMap` branches on it: `USA` with a 5-character ZIP, or `Canada` with the
-  full normalised postal code. Geocodio requires the country spelled out in full —
-  "Canada", not "CA".
+- `buildAddressMap` joins the five components with `", "`. The combined
+  `` parts.push(`${state} ${zip}`) `` goes away, since state and postal code are now
+  separate components.
+- Omit empty components instead of pushing blanks, so a sparse address gives
+  `HALIFAX, NS, Canada` rather than `, HALIFAX, NS, , Canada`. This also changes US strings
+  that have an empty component — see below.
 - `stripPoBox`'s regex (`/,\s*?((po)|(p\.o\.))\s+?box\s.*$/i`) should also strip `C.P.`
   and `CASE POSTALE` suffixes, for the CA addresses that carry a box after a street
   address.
@@ -434,14 +487,21 @@ Changes:
 The existing batch mixes countries freely in one request, which Geocodio accepts, so no
 change to batching or ordering.
 
-**Being verified empirically** ahead of implementation, by hand against Geocodio: that its
-Canadian results return `accuracy_type` values inside `ACCEPTED_ACCURACY_TYPES`
-(`rooftop`, `point`, `range_interpolation`, `nearest_rooftop_match`, `intersection`,
-`street_center`) at `accuracy >= 0.8`. If Canadian coverage reports a type not on that
-list, otherwise-good addresses are silently recorded as not-found, so the list may need a
-Canadian variant. Whatever the hand testing shows about accepted types, address formatting
-and postal-code handling should be settled before §6.1 is written. Once CA rows are in the
-database, `geocode-by-address-id` re-checks the same thing through the real code path.
+#### Two consequences to be aware of
+
+**The US address strings change too.** Adding the comma and dropping empty components
+reshapes the string built for all ~1.6M existing US rows. Geocoding is unaffected (tested).
+The knock-on effect on the retry comparison turned out to be worse than "marginal" and is
+dealt with separately in §6.4.
+
+**The API version is now v2.1, set from the environment.** The hand testing above went to
+`/v2.1/geocode` while `geocodio.ts` called `/v2/geocode`. Rather than re-verify on v2, the
+code moves to v2.1 — the changelog holds nothing that affects this use — and the whole
+endpoint URL, version included, moves out of the source into a `GEOCODIO_URL` environment
+variable, so a future version bump needs no code change. **Already implemented**, see §6.3.
+
+Once CA rows are in the database, `geocode-by-address-id` re-checks all of this through the
+real code path.
 
 ### 6.2 `setPoBox` — must also catch the no-address rows
 
@@ -459,7 +519,114 @@ are and must not be applied to CA rows, where those codes mean nothing. Proposal
 `setPoBox(countryCode)` function with a country-scoped `WHERE`, preserving the existing
 `AND no_geocode = 0` so the statement stays idempotent and cheap.
 
-### 6.3 Out of scope
+### 6.3 `GEOCODIO_URL` (implemented)
+
+The only part of this plan already in the code, because it is independent of the import and
+makes the version easy to change by hand.
+
+- `geocodio.ts` no longer holds `const url = "https://api.geocod.io/v2/geocode"`. A
+  `getUrl()` helper reads `GEOCODIO_URL` and throws `GEOCODIO_URL is not set` when it is
+  missing. The full URL is stored, version included, so nothing in the code assumes the
+  `/vN/geocode` shape.
+- `getUrl()` is called *outside* the `try` in `geocode()`. That function's `catch` is empty,
+  so a throw inside it would have become `Geocodio response -1` in the log —
+  indistinguishable from a network failure or an exhausted quota. Outside it, a missing
+  variable surfaces as itself and the `run()` wrapper in `index.ts` sets exit code 1.
+- `.env.example` documents it, set to `https://api.geocod.io/v2.1/geocode`.
+
+Verified: `pnpm build` is clean, and `geocode-by-geocodio` with the variable unset exits
+non-zero with `Error: GEOCODIO_URL is not set`.
+
+**Deployment note.** `scripts/deploy.sh` only runs `git pull` and `pnpm run build`; it does
+not touch `.env`. So `GEOCODIO_URL` must be added to the server's `.env` **before** this
+change is deployed. Miss it and every geocode run fails from the next hourly cron onward —
+loudly, which is the intended failure, but it is a manual step with no automatic reminder.
+
+### 6.4 The retry comparison (implemented)
+
+The Google cleanup step compared its formatted address to ours with
+`formatted.toLowerCase() !== original.toLowerCase()`. Google's `formatted_address` never
+puts a comma before the postal code:
+
+```
+ours:    207 Cresthaven Drive, HALIFAX, NS, B3M 4B5, Canada
+Google:  207 Cresthaven Dr, Halifax, NS B3M 4B5, Canada
+```
+
+With the comma added for both countries (§6.1), that comparison would have reported **every
+cleaned address as different** and retried the entire failed set at Geocodio each run,
+spending lookups to re-ask about a comma.
+
+**Where the cost actually falls.** Worth being precise, because it is not where it first
+looks. `batchGetFormattedAddresses` makes one Google request per failed address,
+sequentially, *before* any comparison — so the Google spend is one request per Geocodio
+failure every run, and nothing here changes it. What the comma inflated is the **Geocodio
+retry lookups**, which is quota on the free plan rather than money. The fix is still worth
+having; it just is not a saving on the Google bill.
+
+**Implemented** as `addressesMatch()` in `utils.ts`, used in place of the raw comparison.
+It compares on substance, ignoring case, punctuation and whitespace runs. Punctuation
+becomes a space rather than being deleted, so `NS,B3M` and `NS B3M` still agree.
+
+Verified against the real strings:
+
+| Difference | Outcome |
+| --- | --- |
+| comma and case only | retry skipped |
+| case only (`RUE DE LA LICORNE` → `Rue de la Licorne`) | retry skipped |
+| a real word fix (`sleepy holw` → `Sleepy Hollow`) | still retried |
+| street type abbreviated (`Drive` → `Dr`) | still retried |
+
+No change to recorded status: an address whose retry is skipped was already failing and
+still lands on `NOT_FOUND`, exactly as it would have after a retry on a cosmetically
+different string. One lookup fewer, same outcome.
+
+**What this does not fix, and how to decide on it.** Google abbreviates street types
+(`Drive` → `Dr`, `Street` → `St`, `Avenue` → `Ave`) while the FCC and ISED files spell them
+out, so **abbreviations are likely the dominant remaining cause of pointless retries** —
+possibly a larger share than the comma was. Expanding a short list of street types before
+comparing would catch most of them at low risk, but the list has a long tail across English
+and French and should be built from real data, not guessed. `doBatch()` therefore now logs
+the surviving-difference count and up to three example pairs per run, which is enough to
+size the problem after one run and pick the list from what actually shows up.
+
+**One risk considered and dismissed.** Suppressing a retry would be wrong if Geocodio
+parsed our comma form *worse* than Google's comma-free one, because the retry would then
+have been a genuine fix we are now skipping. The hand testing in §6.1 rules this out — the
+comma form returns `rooftop` at accuracy 1. And if it ever did hurt, the fix would be to
+stop sending the comma, not to rely on a retry to undo it.
+
+#### Retries are reformatted before they are sent (implemented)
+
+A retry used to send Google's string verbatim. That is the wrong way round: Google runs the
+administrative area and postal code together, which for Canada — where the postal code
+carries a space of its own — is exactly the shape §6.1's testing found weakest. So a retry
+was being made in a *worse* format than the attempt that had just failed.
+
+`addPostalCodeComma()` in `utils.ts` puts the comma back, so the retry goes out in the one
+format that has actually been tested. It works on the last two comma-separated segments,
+recognising a Canadian `A1A 1A1`/`A1A1A1` or a US `12345`/`12345-6789`, and returns the
+address untouched when the tail does not look like `<area> <postal>, <country>` rather than
+guessing. Verified:
+
+| Input | Result |
+| --- | --- |
+| `207 Cresthaven Dr, Halifax, NS B3M 4B5, Canada` | `..., NS, B3M 4B5, Canada` |
+| `29 Sleepy Hollow, Wilton, NH 03086, USA` | `..., NH, 03086, USA` |
+| `Unit 5, 1065 Av de la Medecine, Quebec, QC G1V 0A6, Canada` | comma added, unit kept |
+| `..., NS, B3M 4B5, Canada` (already correct) | unchanged — idempotent |
+| `Halifax, NS, Canada` (no postal code) | unchanged |
+| `Halifax` (one segment) | unchanged |
+
+This is independent of the retry decision: `addressesMatch()` ignores punctuation, so
+reinstating the comma cannot change which addresses are selected to retry. It only changes
+what is sent once one has been.
+
+Minor, noted and left alone: where our own address truncates a US ZIP to 5 digits, Google
+may return ZIP+4, so a retry can carry the longer form. Geocodio accepts both, and the
+extra precision is if anything an improvement.
+
+### 6.5 Out of scope
 
 `zip-geocode.ts` and the `zipcodes` table are US ZIP-specific. Canadian FSA (first three
 characters of the postal code) geocoding is a separate piece of work and is not part of
@@ -585,8 +752,10 @@ Listed so nothing is lost, to be specified separately:
 - `src/lib/imports/import-en.ts` — set `country_code = 'US'`
 - `src/lib/imports/sql-updates.ts` — §5.2, §5.3, §6.2
 - `src/lib/imports/check-import.ts`, `src/lib/constants.ts` — §5.5
-- `src/lib/geocoding/batch-geocode.ts` — §6.1
-- `src/lib/utils.ts` — `stripPoBox`, §6.1
+- `src/lib/geocoding/batch-geocode.ts` — §6.1; retry comparison §6.4 **done**
+- `src/lib/utils.ts` — `stripPoBox` §6.1; `addressesMatch` and `addPostalCodeComma` §6.4
+  **done**
+- `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
 - `src/index.ts` — §5.6
 - `scripts/update-fcc-data.sh`, `scripts/download-and-update.sh` — country arguments, lock
 - `drizzle/` — migration for the schema changes, plus the `ham_station.country_code`

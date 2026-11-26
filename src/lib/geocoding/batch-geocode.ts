@@ -4,7 +4,7 @@ import { hamAddress, hamLocation } from "../../db/schema.js";
 import { closeDb, getDb } from "../db-helper.js";
 import { GEOCODE_STATUS_NOT_FOUND, GEOCODE_STATUS_NOT_FOUND_RAW_ADDRESS, GEOCODE_STATUS_PENDING, GEOCODE_STATUS_SUCCESS } from "../constants.js";
 import logger from "../logger.js";
-import { isEnvEnabled, stripPoBox } from "../utils.js";
+import { addPostalCodeComma, addressesMatch, isEnvEnabled, stripPoBox } from "../utils.js";
 import { geocodeAddress, geocodeResult } from "../types.js";
 import * as geocodio from "./geocodio.js";
 import * as google from "./google.js";
@@ -84,21 +84,43 @@ async function doBatch(): Promise<batchResult> {
     const formattedAddresses = await google.batchGetFormattedAddresses(someResults.failed);
     const retryAddresses: geocodeAddress[] = [];
 
+    // A few surviving pairs are logged each run. Google abbreviates street types where the
+    // source files spell them out ("Drive" -> "Dr"), which is probably the main remaining
+    // cause of retries that cannot help. Samples let that be sized from real data before
+    // deciding whether to normalise abbreviations too.
+    const examples: string[] = [];
+
     for (const address of formattedAddresses) {
       const formatted = address.address;
       const original = getGeocodeAddress(address.id, addressesMap).address;
 
-      if (formatted.toLowerCase() !== original.toLowerCase()) {
-        // We have a different address to we'll retry.
+      // Compare on substance only. Punctuation and case differences, notably the comma we
+      // put before the postal code and Google never does, would otherwise mark every
+      // cleaned address as different and retry the whole set.
+      if (!addressesMatch(formatted, original)) {
+        // We have a different address to we'll retry. Google runs the administrative area
+        // and postal code together, so put it back into the format the original attempt
+        // used rather than retrying in a shape Geocodio handles less well.
+        const retryAddress = addPostalCodeComma(formatted);
+
         retryAddresses.push({
           id: address.id,
-          address: formatted,
+          address: retryAddress,
           originalStatus: undefined,
         })
+
+        if (examples.length < 3) {
+          examples.push(`${original} -> ${retryAddress}`);
+        }
       }
     }
 
-    logger.info(`Found ${retryAddresses.length} different addresses. Retrying Geocodio`);
+    const cosmetic = formattedAddresses.length - retryAddresses.length;
+    logger.info(`Found ${retryAddresses.length} different addresses (${cosmetic} differed only in case or punctuation). Retrying Geocodio`);
+
+    for (const example of examples) {
+      logger.info(`Retry example: ${example}`);
+    }
 
     if (retryAddresses.length) {
       // Retry with better addresses.
