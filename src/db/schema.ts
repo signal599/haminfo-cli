@@ -246,6 +246,7 @@ export const exportQueue = mysqlTable("export_queue", {
 	index("export_queue_email").on(table.email),
 ]);
 
+// Cache of geocoded US zipcodes, populated on demand from Geocodio.
 export const zipcodes = mysqlTable("zipcodes", {
 	zipcode: varchar({ length: 5 }).notNull(),
 	lat: decimal({ precision: 10, scale: 7 }),
