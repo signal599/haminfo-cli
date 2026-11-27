@@ -1092,11 +1092,28 @@ wait is only announced when it actually happens, then waits up to
 `IMPORT_LOCK_WAIT_SECONDS` (default 3600, overridable from the environment) before giving
 up non-zero.
 
-Where `flock` is absent — it is util-linux, so present on the Ubuntu server but not on
-macOS — the run continues with a warning on stderr rather than failing, matching
-`geocode.sh`. **This means the lock is unexercised on the development Mac**: only the
-fallback branch runs there, so the locking itself is verified by inspection and by the
-`geocode.sh` precedent, not by a test.
+Where `flock` is absent the run continues with a warning on stderr rather than failing,
+matching `geocode.sh`. **macOS is such a case**, so sourcing the script on the development
+Mac prints `flock unavailable, running without a concurrency guard` and carries on. That is
+the fallback working, not a fault: macOS has the `flock(2)` syscall but ships no `flock(1)`
+command, and util-linux is not installed. The consequence is only that the guard is
+inactive locally, where imports are run one at a time by hand anyway.
+
+**The locking itself has been tested.** Since the syscall exists on macOS and only the CLI
+wrapper is missing, a stand-in `flock` was put on `PATH` for the test — a few lines calling
+`fcntl.flock` on the inherited descriptor — so the kernel lock under test was real. Two
+concurrent runs of the real `import-lock.sh`:
+
+- A acquired in 0.1s and held for 4s. B started 1s later, reported
+  `Another import holds …/logs/import.lock, waiting up to 10s`, then acquired at 3.1s —
+  the moment A released — and continued.
+- With B's budget cut to 1s against A's 4s hold, B reported `Gave up waiting … after 1s`
+  and exited 1, which `set -e` in the caller turns into a failed run.
+
+That also confirms the part of the idiom that is easy to get wrong: the lock is taken by a
+child process on a descriptor the shell opened, and it survives that child exiting, because
+the shell still holds the open file description. To exercise it locally without a stand-in,
+`brew install util-linux` provides `flock`.
 
 The messages go to stderr rather than through `write-log`, because the wrapper scripts do
 not source `setup-node.sh` and so have no node available; cron captures stderr.
