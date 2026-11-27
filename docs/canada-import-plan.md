@@ -65,7 +65,7 @@ are effectively all `A1A1A1`.
 ### 1.1 Facts that drive the design
 
 - **Every row maps to an operator class.** Applying the mapping in §3 in order gives
-  `a` 34,025 · `bh` 42,553 · `b` 15,685 = 92,263. No row falls through, so no fallback
+  `A` 34,025 · `BH` 42,553 · `B` 15,685 = 92,263. No row falls through, so no fallback
   branch is needed. (Rows holding only `B`/`C` CW qualifications always also hold `A`,
   `D` or `E`.)
 - **Club rows always carry a person as well.** All 3,231 club rows have a populated
@@ -183,7 +183,7 @@ and when `club_name` is non-empty:
 | `state` | `club_prov_cd` |
 | `zip_code` | `club_postal_code`, normalised (§4.6) |
 
-`applicant_type_code = "C"` satisfies the existing `applicant_type_code != 'I'` test in
+`applicant_type_code = "C"` satisfies the existing `en.applicant_type_code != 'I'` test in
 `updateLicenses` and `importNewLicenses`, so club names land in `ham_station.organization`
 with no SQL change.
 
@@ -199,7 +199,7 @@ individual address on those 2,291 rows is dropped.
 | Column | Source |
 | --- | --- |
 | `unique_system_identifier` | `callsign` |
-| `operator_class` | first match of: `qual_d == "D"` → `"a"`; `qual_e == "E"` → `"bh"`; `qual_a == "A"` → `"b"` |
+| `operator_class` | first match of: `qual_d == "D"` → `"A"`; `qual_e == "E"` → `"BH"`; `qual_a == "A"` → `"B"` |
 | `row_hash` | SHA1 of the raw source line |
 
 Order matters: `D` is tested before `E` and `E` before `A`, because the qualifications are
@@ -240,7 +240,7 @@ American. That is the one place the convenient default is a hazard rather than a
 | Check | Result |
 | --- | --- |
 | Rows per table | 92,263, the file's 92,264 lines less the header |
-| `operator_class` | `a` 34,025 · `bh` 42,553 · `b` 15,685, no nulls |
+| `operator_class` | `A` 34,025 · `BH` 42,553 · `B` 15,685, no nulls |
 | `applicant_type_code` | `I` 89,032 · `C` 3,231 |
 | `country_code` | `CA` on all 92,263 |
 | Distinct `address_hash` | 60,659 |
@@ -260,6 +260,35 @@ Upper-casing the postal code is not cosmetic: **39 rows carry a lowercase postal
 the source, and without it those would have been stored lowercase and excluded by the
 well-formed-postcode check. 71,765 rows end up as a properly spaced `A1A 1A1`, which
 matches the file exactly once upper-casing is applied to it too.
+
+#### Operator class case, and why it does not migrate itself
+
+The classes are stored uppercase — `A`, `BH`, `B` — matching the FCC's own uppercase codes.
+The qualification *flags* are read case-insensitively: all 92,263 rows have them uppercase
+today, but the same file's 39 lowercase postal codes show its case is not guaranteed, and a
+lowercase flag would otherwise produce no class at all rather than a visible error.
+
+**Changing the case does not propagate through the pipeline**, which is worth knowing
+because it is counter-intuitive. `row_hash` is taken over the raw source line, so it is
+unchanged by anything the importer does with the values; `total_hash` therefore matches,
+and `updateLicenses` — which only touches rows where `hs.total_hash != hd.total_hash` —
+updates nothing.
+
+Demonstrated directly rather than inferred: after re-importing `fcc_license_am` with
+uppercase classes, `VA1AA`'s `row_hash` is still `9d0917e4…`, byte for byte the SHA1 of its
+raw line in the source file, while its `operator_class` has changed from `a` to `A`. The
+hash cannot see a change the importer makes to a derived value.
+
+So any database that already holds Canadian stations needs a one-off fix:
+
+```sql
+UPDATE ham_station SET operator_class = UPPER(operator_class) WHERE country_code = 'CA';
+```
+
+Run on dev, changing all 92,263 rows, with the US classes untouched. **Production needs
+nothing**: no Canadian data has been imported there, so its first import writes uppercase
+from the start. The same reasoning applies to any future change that alters how a value is
+derived rather than what the source file says — the hashes will not notice.
 
 ---
 
@@ -297,8 +326,8 @@ so the value is stated by the importer rather than left to a default.
 
 | Table.column | Now | Change to | Why |
 | --- | --- | --- | --- |
-| `fcc_license_am.operator_class` | `char(1)` | `char(2)` | `"bh"` |
-| **`ham_station.operator_class`** | `varchar(1)` | `varchar(2)` | `updateLicenses` copies `am.operator_class` into it — without this, `"bh"` is truncated to `"b"` and 42,553 Basic-with-Honours stations become indistinguishable from Basic. Not in the original request; required. |
+| `fcc_license_am.operator_class` | `char(1)` | `char(2)` | `"BH"` |
+| **`ham_station.operator_class`** | `varchar(1)` | `varchar(2)` | `updateLicenses` copies `am.operator_class` into it — without this, `"BH"` is truncated to `"B"` and 42,553 Basic-with-Honours stations become indistinguishable from Basic. Not in the original request; required. |
 | `fcc_license_en.first_name` | `varchar(20)` | `varchar(50)` | source field is 50 wide, 33 used |
 | `fcc_license_en.last_name` | `varchar(20)` | `varchar(50)` | 30 used |
 | `fcc_license_en.city` | `varchar(20)` | `varchar(40)` | 35 used |
@@ -504,7 +533,7 @@ has not been applied yet.
 | Function | Change |
 | --- | --- |
 | `importNewAddresses` | `'US' AS address__country_code` → `en.country_code`. Required: otherwise CA addresses are stored as US and geocode against the wrong country. **Done.** |
-| `updateLicenses`, `importNewLicenses` | add `country_code = en.country_code` (§4.7). Required: the §5.3 delete keys off it. **Done.** |
+| `updateLicenses`, `importNewLicenses` | add `country_code = en.country_code` (§4.7). Required: the §5.3 delete keys off it. Also qualify the bare `applicant_type_code` in their `CASE` as `en.applicant_type_code` — unambiguous today, since no other joined table has that column, but clearer and proof against one gaining it. **Done.** |
 | `deleteInactiveStations` | take a country code and scope the delete (§5.3). **Done.** |
 | `setPoBox` | country-aware rules (§6.2). Still to do. |
 | `updateHash`, `deleteInactiveAddresses`, `deleteInactiveLocations` | unchanged |
@@ -531,9 +560,9 @@ instead.
 | `delete-fcc-inactive-addresses` / `-locations` | 0 each |
 
 Afterwards `ham_station` holds 92,263 CA and 823,954 US rows, `ham_address` 60,659 CA and
-780,830 US. The operator classes came through intact — `bh` 42,553, `a` 34,025, `b` 15,685
+780,830 US. The operator classes came through intact — `BH` 42,553, `A` 34,025, `B` 15,685
 — which is also the first end-to-end proof that widening `ham_station.operator_class` to
-two characters (§4.3) works, since `bh` would otherwise have arrived as `b`. All 3,231
+two characters (§4.3) works, since `BH` would otherwise have arrived as `B`. All 3,231
 clubs have `organization` set, every CA station resolves to a `ham_address` row, and
 spot-checked rows carry their accents and spaced postal codes through the join.
 
@@ -1086,8 +1115,10 @@ Listed so nothing is lost, to be specified separately:
   `address__administrative_area`, so an unfiltered export would silently start including
   Canadian rows. A `country_code` on `export_queue` and in the WHERE clause is the obvious
   fix, but it spans both repos.
-- Operator class display: the two-character `bh` value, and the fact that Canadian classes
-  (`a`, `b`, `bh`) are not FCC classes.
+- Operator class display: the two-character `BH` value, and the fact that the Canadian
+  classes (`A`, `B`, `BH`) are not the FCC ones (`T`, `G`, `E`, `A`, `N`, `P`). Note `A`
+  occurs in both and means Advanced in both, but the sets are otherwise disjoint, so the
+  class has to be read together with `country_code`.
 - Anywhere "FCC" appears in user-facing copy.
 
 ---

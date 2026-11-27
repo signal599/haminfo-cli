@@ -46,7 +46,7 @@ export async function updateLicenses() {
     hs.middle_name = en.mi,
     hs.last_name = en.last_name,
     hs.suffix = en.suffix,
-    hs.organization = CASE WHEN applicant_type_code != 'I' THEN en.entity_name ELSE NULL END,
+    hs.organization = CASE WHEN en.applicant_type_code != 'I' THEN en.entity_name ELSE NULL END,
     hs.operator_class = am.operator_class,
     hs.previous_callsign = am.previous_callsign,
     hs.country_code = en.country_code,
@@ -74,7 +74,7 @@ export async function importNewLicenses() {
     organization, operator_class, previous_callsign, country_code, total_hash, address_hash,
     created, changed)
     SELECT hd.call_sign AS callsign, en.first_name, en.mi AS middle_name, en.last_name, en.suffix,
-    CASE WHEN applicant_type_code != 'I' THEN en.entity_name ELSE NULL END AS organization,
+    CASE WHEN en.applicant_type_code != 'I' THEN en.entity_name ELSE NULL END AS organization,
     am.operator_class, am.previous_callsign, en.country_code, hd.total_hash, en.address_hash,
     unix_timestamp() AS created, unix_timestamp() AS changed
     FROM fcc_license_hd hd

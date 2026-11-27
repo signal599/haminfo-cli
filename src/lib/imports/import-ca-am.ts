@@ -12,22 +12,27 @@ import { CA_FIELD, caCallsign, caDelimiter, caFilePath } from "./import-ca-helpe
  * do not affect the class.
  *
  * In the 2026-11-21 file every row matches one of the three, so operatorClass is never
- * null in practice: 34,025 'a', 42,553 'bh' and 15,685 'b'.
+ * null in practice: 34,025 'A', 42,553 'BH' and 15,685 'B'.
  */
 function operatorClass(fields: string[]): string | null {
-  if (fields[CA_FIELD.qualD] === "D") {
+  // Flags are compared case-insensitively. They are all uppercase in the current file, but
+  // the same file carries 39 lowercase postal codes, so its case is not guaranteed — and a
+  // lowercase flag would otherwise yield no class at all, silently.
+  const qual = (index: number) => (fields[index] ?? "").toUpperCase();
+
+  if (qual(CA_FIELD.qualD) === "D") {
     // Advanced.
-    return "a";
+    return "A";
   }
 
-  if (fields[CA_FIELD.qualE] === "E") {
+  if (qual(CA_FIELD.qualE) === "E") {
     // Basic with Honours.
-    return "bh";
+    return "BH";
   }
 
-  if (fields[CA_FIELD.qualA] === "A") {
+  if (qual(CA_FIELD.qualA) === "A") {
     // Basic.
-    return "b";
+    return "B";
   }
 
   // No recognised qualification. The licence is still real, so the row is kept with no
