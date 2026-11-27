@@ -4,6 +4,7 @@ import { Transform } from "stream";
 import { stringify } from "csv-stringify";
 import mysql from "mysql2";
 import { exportJob } from "../types.js";
+import { assertCountryCode } from "../utils.js";
 
 const CSV_COLUMNS = [
   "callsign",
@@ -71,9 +72,25 @@ export async function writeExportCsv(job: exportJob, filePath: string): Promise<
   }
 }
 
+/**
+ * The filters, as SQL and bound parameters.
+ *
+ * Every export is of one country. The country condition is unconditional: ham_station and
+ * ham_address hold both countries, so without it a request for "all states" returns
+ * Canadian rows to someone who asked for the US, and vice versa. A state of '**' means the
+ * whole of the selected country, which is now a filter in itself rather than no filter.
+ *
+ * ham_station.country_code is the column filtered on, not ham_address.address__country_code:
+ * the export is of stations, and that column is NOT NULL where the address one is nullable.
+ *
+ * The country arrives from the export form by way of the database, so it is validated
+ * rather than trusted. It is bound as a parameter, so this is about catching a value that
+ * would silently export nothing: assertCountryCode throws, runExport marks the job failed
+ * and the requester is emailed, instead of being sent an empty file.
+ */
 function buildWhereClause(job: exportJob): { where: string; params: string[] } {
-  const conditions: string[] = [];
-  const params: string[] = [];
+  const conditions: string[] = ["hs.country_code = ?"];
+  const params: string[] = [assertCountryCode(job.countryCode)];
 
   if (job.state && job.state !== "**") {
     conditions.push("ha.address__administrative_area = ?");
@@ -81,12 +98,15 @@ function buildWhereClause(job: exportJob): { where: string; params: string[] } {
   }
 
   if (job.zip) {
+    // A prefix match, unchanged, and it needs no special case for Canada: the form sends a
+    // Canadian postal code as its FSA, the first three characters, and 'B3M%' matches the
+    // stored 'B3M 4C9'. The collation is case insensitive, so 'b3m' matches too.
     conditions.push("ha.address__postal_code LIKE CONCAT(?, '%')");
     params.push(job.zip);
   }
 
   return {
-    where: conditions.length ? `WHERE ${conditions.join(" AND ")}` : "",
+    where: `WHERE ${conditions.join(" AND ")}`,
     params,
   };
 }

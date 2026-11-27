@@ -463,10 +463,31 @@ Nothing in the existing code reads these columns in a way the changes affect: th
 `sql-updates.ts` are equality between the two identifier columns, and the only ordering use
 is `MIN(unique_system_identifier)` picking a representative row (§4.1).
 
+Execution 3 — `export_queue`, for the country filter on the export (§5.7). A small table
+— eight rows on dev — so this is quick whatever it holds; it took 111ms there. The
+`DEFAULT` backfills every existing row as a US export, which is what each of them was.
+
+```sql
+ALTER TABLE export_queue
+  ADD COLUMN country_code CHAR(2) NOT NULL DEFAULT 'US' AFTER email;
+```
+
+Verify:
+
+```sql
+SELECT COUNT(*) FROM export_queue WHERE country_code <> 'US';
+```
+
+Expect `0`. On dev: `0`, with all eight rows still present, the column `NOT NULL` and
+`utf8mb4_0900_ai_ci` like the rest of the table.
+
+`zip` is deliberately left at `varchar(5)` — see §5.7 for why the FSA-only front end needs
+no more than that.
+
 **A database restored from production needs this DDL again.** Production has not had it
 yet, so a fresh restore brings back `decimal(9,0)` identifiers, a one-character
-`operator_class` and no `country_code` anywhere. Run both executions before attempting a
-Canadian import, or `import-ca-hd` fails on the first insert trying to put a callsign in a
+`operator_class` and no `country_code` anywhere. Run all three executions before attempting
+a Canadian import, or `import-ca-hd` fails on the first insert trying to put a callsign in a
 decimal column — loudly, at least, rather than silently. The `ADD COLUMN ... DEFAULT 'US'`
 correctly backfills every restored US row, so the migration works on a fresh copy exactly
 as it did the first time.
@@ -655,6 +676,88 @@ Changed to take a `<country>` argument (`US` or `CA`), validated against those t
 `update-fcc-data.sh` passes `US`, the new CA script passes `CA`. Making the argument
 required rather than defaulting to `US` means an un-updated caller fails loudly instead of
 silently deleting the wrong country's stations.
+
+### 5.7 The export must be scoped to one country (implemented)
+
+`ham_station` and `ham_address` now hold both countries, so an export that filters only on
+administrative area and postal-code prefix returns both. `export-csv.ts`'s
+`buildWhereClause` did exactly that: a request for every state got Canada too, and the
+`WHERE` clause disappeared entirely when neither filter was set.
+
+Every export is now of one country, chosen on the form.
+
+**`export_queue.country_code char(2) NOT NULL DEFAULT 'US'`** (new; DDL in §4.9). The
+default means the eight rows already in the table, and anything the front end writes before
+the country field reaches it, stay US exports rather than becoming invalid.
+
+**The country condition is unconditional**, so the `WHERE` is never empty:
+
+```ts
+const conditions: string[] = ["hs.country_code = ?"];
+const params: string[] = [assertCountryCode(job.countryCode)];
+```
+
+`hs.country_code` and not `ha.address__country_code`: the export is of stations, and that
+column is `NOT NULL` where the address one is nullable.
+
+`assertCountryCode` because the value arrives from the form by way of the database. It is
+bound as a parameter, so this is not about injection — it is about an unexpected value
+exporting nothing at all. The throw happens inside `runExport`'s `try`, so the job is
+marked failed and the requester emailed, rather than being sent an empty file.
+
+**`state = '**'` now means the whole of the selected country**, which is a filter in itself
+rather than the absence of one. Nothing in the code had to change for that — skipping the
+area condition on `'**'` already did the right thing once the country condition was there.
+
+**The postal code stays a plain prefix match.** ham-next queries on the FSA — the first
+three characters, `B3M` — never a full `B3M 4C9`, so `LIKE 'B3M%'` matches the stored
+seven-character value as it is, and the collation makes `b3m` work too. `export_queue.zip`
+therefore needs no widening: `varchar(5)` holds a five-digit ZIP and a three-character FSA
+alike. (An earlier draft of this change widened it to 7 and stripped spaces from both sides
+of the comparison so that a full postal code would match however it was typed. Both were
+removed once the FSA-only decision was confirmed — they solved a problem the form does not
+create.)
+
+**File names carry the country**: `CA-ALL-xkwcs-17.csv`, `US-83669-aprao-15.csv`. Without
+it `ALL` no longer says what was exported, since a whole-country request is now one country
+rather than everything.
+
+Verified on dev, every filter against an independently written `COUNT(*)` for the same
+predicate:
+
+| Export | Rows | Expected |
+| --- | --- | --- |
+| US, all states | 756,690 | 756,690 |
+| CA, all provinces | 16 | 16 |
+| CA, `AB` | 16 | 16 |
+| CA, `ON` | 0 | 0 |
+| CA, FSA `T4H` | 3 | 3 |
+| CA, FSA `t4h` | 3 | 3 |
+| CA, `AB` + `T3K` | 2 | 2 |
+| US, ZIP `90210` | 49 | 49 |
+| US, ZIP prefix `902` | 2,510 | 2,510 |
+| US, state `CA` | 92,777 | 92,777 |
+| US, state `ON` | 0 | 0 |
+| country `XX` | throws | — |
+
+Two things worth drawing out of that table. **756,690 + 16 = 756,706, exactly what the
+unfiltered query returned**, so the country condition partitions the rows with none lost or
+duplicated. And **US + state `CA` returns 92,777 California rows and no Canadian ones** —
+the one place where a state code and a country code collide textually, which is why the
+filter is on `country_code` and not on the area.
+
+The CA figures are small because only 16 Canadian addresses had been geocoded on dev at
+the time; the counts match their independent predicates regardless, and will grow as
+`geocode.sh` works through the backlog.
+
+Also run through `processExportQueue` itself rather than `writeExportCsv` alone, to check
+the country survives the claim: two Canadian jobs inserted as pending came back
+`status = 2` with `file_name` `CA-ALL-xkwcs-17.csv` (16 rows) and `CA-T4H-jbkwi-18.csv`
+(3 rows). SMTP was pointed at a dead port for that run, which also confirmed the mail
+failure is swallowed and the job still completes. The test rows were deleted afterwards.
+
+The CSV columns are unchanged, country among them: each export is one country, so a column
+saying which would be the same value on every row.
 
 ---
 
@@ -1177,19 +1280,19 @@ every FCC class is one.
   rough equivalent of a ZIP prefix for area searching).
 - Anywhere "FCC" appears in user-facing copy.
 
-### Needs a change in *this* repo, alongside the front end
+### Settled in *this* repo (§5.7, implemented)
 
-Worth separating out, because they are easy to mistake for front-end work:
+Both of these were listed here as waiting on the front-end decision. That decision is made:
+ham-next handles Canadian postal codes and queries on the FSA only.
 
-- **`export_queue.zip` is `varchar(5)`** (defined in `schema.ts` here, written by the front
-  end). A Canadian postal code is 7 characters with the space, so a full-postal-code search
-  would be silently truncated to `B3M 4`. An FSA search at 3 characters fits as it is. So
-  the form-field decision above determines whether this column needs widening.
-- **An unfiltered export now includes Canadian rows.** `export-csv.ts`'s
-  `buildWhereClause` filters only on administrative area and postal-code prefix, so a user
-  asking for every state gets Canada too. Needs a country filter, which means
-  `export_queue` carrying the country and the form choosing it.
+- **The export is now scoped to one country.** `export_queue` carries `country_code`, the
+  form chooses it, and `state = '**'` exports the whole of that country. §5.7.
+- **`export_queue.zip` stays `varchar(5)`.** An FSA is three characters, so nothing needed
+  widening.
 - `export_queue.state varchar(2)` is fine as it is, given no collisions.
+
+Still needed in the front end for this: the country selector on the export form, writing
+`export_queue.country_code`.
 
 ---
 
@@ -1218,6 +1321,8 @@ Worth separating out, because they are easy to mistake for front-end work:
   **done**
 - `src/lib/geocoding/geocodio.ts`, `.env.example` — §6.3, **done**
 - `src/index.ts` — §5.6, **done**
+- `src/lib/exports/export-csv.ts`, `src/lib/exports/export-queue.ts`, `src/lib/types.ts` —
+  the export country filter §5.7, **done**
 - `scripts/update-fcc-data.sh` — country arguments, **done**
 - `scripts/download-and-update.sh` — shared lock, **done**
 - `CLAUDE.md` — the second cron script and the lock, **done**
@@ -1231,13 +1336,12 @@ Worth separating out, because they are easy to mistake for front-end work:
   `MIN_ZIP_BYTES` from the real archive size.
 - Apply §4.9 on the server and add `GEOCODIO_URL` to its `.env` (§6.3).
 - Add the Canadian cron entry, on a different day from the FCC one (§7.3).
-- §9's two items in this repo: the `export_queue.zip` width, and a country filter on the
-  export, both of which depend on a front-end decision first.
-- §9's front-end changes.
+- §9's front-end changes: the postal-code field (done in ham-next), the country selector on
+  the export form, and the user-facing "FCC" copy.
 
 **Database**
 
-- The DDL for the schema changes is in §4.9, run by hand. There are no drizzle migration
+- The DDL for the schema changes is in §4.9, in three executions, run by hand. There are no drizzle migration
   files in this project. **Needed on any database restored from production**, which has
   not had it yet. **Still to run on the server**, where it is a
   prerequisite for deploying any of this.

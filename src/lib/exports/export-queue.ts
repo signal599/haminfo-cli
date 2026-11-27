@@ -94,6 +94,7 @@ async function claimNextJob(): Promise<exportJob | null> {
   return {
     id: row.id,
     email: row.email,
+    countryCode: row.countryCode,
     state: row.state,
     zip: row.zip,
     delimiter: row.delimiter,
@@ -102,10 +103,12 @@ async function claimNextJob(): Promise<exportJob | null> {
 }
 
 function buildFileName(job: exportJob): string {
+  // The country leads, because without it "ALL" no longer says what was exported: a
+  // whole-country request now means one country, not everything in the database.
   const filter = job.zip || (job.state && job.state !== "**" ? job.state : "ALL");
   const random = randomBytes(4).toString("base64url").toLowerCase().slice(0, 5);
 
-  return `${filter}-${random}-${job.id}.csv`;
+  return `${job.countryCode}-${filter}-${random}-${job.id}.csv`;
 }
 
 async function runExport(job: exportJob): Promise<void> {

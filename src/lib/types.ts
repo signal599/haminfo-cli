@@ -27,6 +27,7 @@ export type geocodeResult = {
 export type exportJob = {
   id: number;
   email: string;
+  countryCode: string;
   state: string | null;
   zip: string | null;
   delimiter: string;

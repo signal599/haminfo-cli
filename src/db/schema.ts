@@ -224,7 +224,14 @@ export const magicLinkTokens = mysqlTable("magic_link_tokens", {
 export const exportQueue = mysqlTable("export_queue", {
 	id: int({ unsigned: true }).autoincrement().notNull(),
 	email: varchar({ length: 254 }).notNull(),
+	// 'US' or 'CA', chosen on the export form. Scopes the export: without it a request for
+	// every state returns both countries. Defaulted so any row written before the form
+	// carries the field — and any row that predates the column — stays a US export.
+	countryCode: char("country_code", { length: 2 }).default('US').notNull(),
 	state: varchar({ length: 2 }),
+	// Five is enough for both countries and needs no change for Canada: a US ZIP is five
+	// digits, and the form submits a Canadian postal code as its FSA — the first three
+	// characters, 'B3M' — never the full 'B3M 4C9'.
 	zip: varchar({ length: 5 }),
 	delimiter: varchar({ length: 1 }).notNull(),
 	enclosure: varchar({ length: 1 }).notNull(),
