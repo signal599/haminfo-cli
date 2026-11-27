@@ -996,10 +996,31 @@ Mirrors `download-fcc-data.sh`:
 - `unzip -tq` integrity check before extracting
 - `unzip -o amateur_delim.zip amateur_delim.txt`
 
-**This is the one piece nothing has exercised.** The ISED host still resets the TLS
-connection from the development Mac (`curl: (35) Recv failure`), on a second attempt days
-after the first, so the download has never run from here. Syntax-checked only; **run it
-once by hand on the server** before trusting the cron.
+**This is the one piece nothing has exercised locally.** It works on the server and in a
+browser; it fails from the development Mac with `curl: (35) Recv failure: Connection reset
+by peer`. Syntax-checked only here, so **run it once by hand on the server** before
+trusting the cron.
+
+The Mac failure is a TLS-library incompatibility, not a problem with the script, the URL
+or the network. Diagnosed, in case it resurfaces:
+
+- TCP to port 443 connects, and plain HTTP to the same host returns its 301 — so routing
+  and DNS are fine (the host is IPv4-only, so no Happy Eyeballs story either).
+- The certificate chain is genuine — `*.ic.gc.ca` → Entrust → Sectigo → USERTrust, verify
+  code 0 — so nothing is intercepting TLS.
+- Deterministic, 5 attempts each way, so not rate limiting.
+- It depends entirely on the TLS library: **Homebrew curl 8.23 (OpenSSL 4.1.0) fails,
+  while `/usr/bin/curl` (Apple, SecureTransport) returns 200, and `openssl s_client` from
+  OpenSSL 3.5.9 completes a TLS 1.3 handshake.** Old LibreSSL 3.3.6 also fails.
+- The server reads the ClientHello and sends a TCP reset — no ServerHello, no TLS alert.
+  That is a front end that cannot parse the hello, not one declining it.
+- Comparing the two hellos: OpenSSL 4.1.0's is 1592 bytes against 3.5.9's 1544, and
+  advertises three extra groups, two of which (`0x11ee`, `0x0029`) OpenSSL 3.5.9 does not
+  even have names for, plus `post_handshake_auth`. ALPN and the `SecP256r1MLKEM768` group
+  were each ruled out by adding them to a working 3.5.9 hello.
+
+So: a very new OpenSSL advertising codepoints that ISED's TLS terminator chokes on. If the
+download is ever needed on a Mac, `/usr/bin/curl` works.
 
 `MIN_ZIP_BYTES` is therefore **1,500,000, an estimate rather than a measurement**: zipping
 the three November 2026 files locally came to 2.3MB, and the floor sits well under that so
