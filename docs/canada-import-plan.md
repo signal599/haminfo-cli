@@ -463,6 +463,14 @@ Nothing in the existing code reads these columns in a way the changes affect: th
 `sql-updates.ts` are equality between the two identifier columns, and the only ordering use
 is `MIN(unique_system_identifier)` picking a representative row (§4.1).
 
+**A database restored from production needs this DDL again.** Production has not had it
+yet, so a fresh restore brings back `decimal(9,0)` identifiers, a one-character
+`operator_class` and no `country_code` anywhere. Run both executions before attempting a
+Canadian import, or `import-ca-hd` fails on the first insert trying to put a callsign in a
+decimal column — loudly, at least, rather than silently. The `ADD COLUMN ... DEFAULT 'US'`
+correctly backfills every restored US row, so the migration works on a fresh copy exactly
+as it did the first time.
+
 ---
 
 ## 5. Code changes
@@ -1104,22 +1112,46 @@ also blank. No special handling, and no expectation that they ever geocode.
 
 ---
 
-## 9. ham-next implications (not part of this change)
+## 9. The front end (not part of this change)
 
-Listed so nothing is lost, to be specified separately:
+Listed so nothing is lost. The expectation that little needs to change looks right — the
+list below is short, and the one thing that might have been nasty turns out not to be.
 
-- Station and address queries that assume US data: state/province filters, ZIP vs postal
-  code search, anything keyed on a 5-character ZIP.
-- The export UI and `export_queue`: `state varchar(2)` and `zip varchar(5)` cannot express
-  a Canadian postal code, and `export-csv.ts`'s `buildWhereClause` filters only on
-  `address__administrative_area`, so an unfiltered export would silently start including
-  Canadian rows. A `country_code` on `export_queue` and in the WHERE clause is the obvious
-  fix, but it spans both repos.
-- Operator class display: the two-character `BH` value, and the fact that the Canadian
-  classes (`A`, `B`, `BH`) are not the FCC ones (`T`, `G`, `E`, `A`, `N`, `P`). Note `A`
-  occurs in both and means Advanced in both, but the sets are otherwise disjoint, so the
-  class has to be read together with `country_code`.
+### Confirmed not a problem
+
+**Province codes do not collide with state codes.** Checked against the imported data: the
+13 Canadian codes (`AB BC MB NB NL NS NT NU ON PE QC SK YT`) and the 60 US ones
+(`AA AE AK AL AP AR AS AZ CA CO … WY`, including the territories and military codes) have
+**no value in common**. So anything filtering on `address__administrative_area` stays
+unambiguous, and the existing state dropdown only needs the provinces added to it — no
+country disambiguation, no compound key.
+
+**Operator class needs nothing.** It is an indicator on the map popup, so the Canadian
+values (`A`, `B`, `BH`) sitting alongside the FCC ones (`T`, `G`, `E`, `A`, `N`, `P`) is
+fine, `A` appearing in both included. Worth knowing only that `BH` is two characters where
+every FCC class is one.
+
+### Needs a change in the front end
+
+- **The postal code form field.** A Canadian postal code is `A1A 1A1` — letters, and a
+  space — where the field expects five digits. Also a choice to make: whether the field
+  takes a full postal code, or just the FSA (the first three characters, which is the
+  rough equivalent of a ZIP prefix for area searching).
 - Anywhere "FCC" appears in user-facing copy.
+
+### Needs a change in *this* repo, alongside the front end
+
+Worth separating out, because they are easy to mistake for front-end work:
+
+- **`export_queue.zip` is `varchar(5)`** (defined in `schema.ts` here, written by the front
+  end). A Canadian postal code is 7 characters with the space, so a full-postal-code search
+  would be silently truncated to `B3M 4`. An FSA search at 3 characters fits as it is. So
+  the form-field decision above determines whether this column needs widening.
+- **An unfiltered export now includes Canadian rows.** `export-csv.ts`'s
+  `buildWhereClause` filters only on administrative area and postal-code prefix, so a user
+  asking for every state gets Canada too. Needs a country filter, which means
+  `export_queue` carrying the country and the form choosing it.
+- `export_queue.state varchar(2)` is fine as it is, given no collisions.
 
 ---
 
@@ -1161,12 +1193,15 @@ Listed so nothing is lost, to be specified separately:
   `MIN_ZIP_BYTES` from the real archive size.
 - Apply §4.9 on the server and add `GEOCODIO_URL` to its `.env` (§6.3).
 - Add the Canadian cron entry, on a different day from the FCC one (§7.3).
-- §9, the ham-next changes.
+- §9's two items in this repo: the `export_queue.zip` width, and a country filter on the
+  export, both of which depend on a front-end decision first.
+- §9's front-end changes.
 
 **Database**
 
 - The DDL for the schema changes is in §4.9, run by hand. There are no drizzle migration
-  files in this project. **Applied to dev; still to run on the server**, where it is a
+  files in this project. **Needed on any database restored from production**, which has
+  not had it yet. **Still to run on the server**, where it is a
   prerequisite for deploying any of this.
 
 **Required before anything else works:** §4.1 (`unique_system_identifier`), §4.2
